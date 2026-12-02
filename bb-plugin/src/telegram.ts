@@ -82,6 +82,12 @@ export interface TgMessage {
     chat?: TgChat;
     message_id?: number;
     date: number;
+    /** type "user": who wrote it. */
+    sender_user?: TgUser;
+    /** type "hidden_user": the name they show. */
+    sender_user_name?: string;
+    /** type "chat": the group or channel that sent it on someone's behalf. */
+    sender_chat?: TgChat;
   };
   reply_to_message?: TgMessage;
 }

@@ -388,3 +388,29 @@ test("a partly unavailable album still sends what it can", async () => {
   assert.equal(usableMedia(post).length, 2);
   assert.equal(missingMedia(post), 1);
 });
+
+test("forwarded messages are sorted into posts: albums whole, a bare picture joins its text, posts with text stay apart", async () => {
+  const { groupMaterial } = await import("../src/bot.ts");
+  const from = (id, extra = {}) => ({ message_id: 900 + id, date: 0, chat: { id: 1, type: "private" }, forward_origin: { type: "channel", chat: { id: -1, type: "channel", username: "x" }, message_id: id, date: 0 }, ...extra });
+  const three = groupMaterial([from(1, { text: "Первая новость с текстом" }), from(2, { text: "Вторая новость с текстом" }), from(3, { text: "Третья новость с текстом" })]);
+  assert.equal(three.length, 3);
+  const pair = groupMaterial([from(10, { photo: [{ file_id: "p" }] }), from(11, { text: "Текст к картинке выше" })]);
+  assert.equal(pair.length, 1);
+  assert.equal(pair[0].length, 2);
+  const album = groupMaterial([from(20, { media_group_id: "g", photo: [{ file_id: "a" }] }), from(21, { media_group_id: "g", photo: [{ file_id: "b" }], caption: "Подпись альбома" })]);
+  assert.equal(album.length, 1);
+  const far = groupMaterial([from(30, { photo: [{ file_id: "p" }] }), from(40, { text: "Далёкий пост" })]);
+  assert.equal(far.length, 2, "a picture far from any text stays on its own");
+});
+
+test("a picture joins the text posted at the same moment, and forwards from different people stay apart", async () => {
+  const { groupMaterial } = await import("../src/bot.ts");
+  const post = (id, date, extra = {}) => ({ message_id: 800 + id, date: 0, chat: { id: 1, type: "private" }, forward_origin: { type: "channel", chat: { id: -1, type: "channel", username: "x" }, message_id: id, date }, ...extra });
+  // picture then text per story: 100 photo, 101 text A, 102 photo, 103 text B
+  const units = groupMaterial([post(100, 1000, { photo: [{ file_id: "p100" }] }), post(101, 1005, { text: "Первая история: подробный текст новости" }), post(102, 1600, { photo: [{ file_id: "p102" }] }), post(103, 1604, { text: "Вторая история: подробный текст новости" })]);
+  const byText = Object.fromEntries(units.map((unit) => [unit.find((m) => m.text)?.text.slice(0, 6), unit.map((m) => m.forward_origin.message_id).sort()]));
+  assert.deepEqual(byText["Первая"], [100, 101]);
+  assert.deepEqual(byText["Вторая"], [102, 103]);
+  const person = (id, userId, extra) => ({ message_id: id, date: 1000, chat: { id: 1, type: "private" }, forward_origin: { type: "user", sender_user: { id: userId, is_bot: false, first_name: "U" }, date: 1000 }, ...extra });
+  assert.equal(groupMaterial([person(1, 11, { photo: [{ file_id: "a" }] }), person(2, 22, { text: "Текст совсем другого человека, длинный" })]).length, 2);
+});

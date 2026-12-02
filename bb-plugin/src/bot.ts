@@ -133,6 +133,111 @@ function reasonKeyboard(storyId: number, tag: string): InlineKeyboard {
   ];
 }
 
+/**
+ * Quiet time that closes a batch of forwarded messages, and the longest a
+ * batch may gather. An album waits longer: after a lost connection the bot
+ * loop pauses 5 s, and the rest of the album must still join it.
+ */
+const MATERIAL_QUIET_MS = 2000;
+const MATERIAL_MAX_MS = 8000;
+const ALBUM_QUIET_MS = 6500;
+const ALBUM_MAX_MS = 20000;
+/** A post needs at least this much text to be written from. */
+const MIN_TEXT = 20;
+/** A picture and its own text are posted within this many seconds of each other. */
+const PAIR_SECONDS = 180;
+
+/** Where a forwarded message came from: the same channel, person or group (or the owner's own messages). */
+function originOf(message: TgMessage): string {
+  const origin = message.forward_origin;
+  if (origin === undefined) return "self";
+  if (origin.type === "channel" && origin.chat !== undefined) return `channel:${origin.chat.id}`;
+  if (origin.type === "chat" && origin.sender_chat !== undefined) return `chat:${origin.sender_chat.id}`;
+  if (origin.type === "user" && origin.sender_user !== undefined) return `user:${origin.sender_user.id}`;
+  if (origin.type === "hidden_user" && origin.sender_user_name !== undefined) return `hidden:${origin.sender_user_name}`;
+  // Nothing to tell senders apart by: never merge it with anything else.
+  return `unknown:${message.message_id}`;
+}
+
+/** When the original was posted (a forward) or sent (the owner's own message). */
+function originDateOf(message: TgMessage): number {
+  return message.forward_origin?.date ?? message.date;
+}
+
+/** The message's id in its own chat: the channel post's id for a forward, else the message id. */
+function originIdOf(message: TgMessage): number {
+  return message.forward_origin?.message_id ?? message.message_id;
+}
+
+function hasText(message: TgMessage): boolean {
+  return (message.text ?? message.caption ?? "").trim().length >= MIN_TEXT;
+}
+
+/** The photo, video, GIF or file a message carries, as the bot can send it again. */
+function mediaOf(message: TgMessage): StoredMedia | null {
+  if (message.photo !== undefined && message.photo.length > 0) {
+    return { kind: "photo", url: null, fileId: (message.photo[message.photo.length - 1] as { file_id: string }).file_id };
+  }
+  if (message.video !== undefined) return { kind: "video", url: null, fileId: message.video.file_id };
+  if (message.animation !== undefined) return { kind: "animation", url: null, fileId: message.animation.file_id };
+  if (message.document !== undefined) return { kind: "document", url: null, fileId: message.document.file_id };
+  return null;
+}
+
+/**
+ * Sorts a batch of forwarded messages into posts: an album is one post, and a
+ * message without text (a picture posted apart from its text) joins the
+ * message with text right next to it from the same channel. Messages with
+ * their own text stay separate posts.
+ */
+export function groupMaterial(messages: TgMessage[]): TgMessage[][] {
+  const units: { messages: TgMessage[]; origin: string; ids: number[]; dates: number[] }[] = [];
+  const albums = new Map<string, (typeof units)[number]>();
+  for (const message of messages) {
+    const album = message.media_group_id === undefined ? undefined : albums.get(message.media_group_id);
+    if (album !== undefined) {
+      album.messages.push(message);
+      album.ids.push(originIdOf(message));
+      album.dates.push(originDateOf(message));
+      continue;
+    }
+    const unit = { messages: [message], origin: originOf(message), ids: [originIdOf(message)], dates: [originDateOf(message)] };
+    units.push(unit);
+    if (message.media_group_id !== undefined) albums.set(message.media_group_id, unit);
+  }
+  const textless = units.filter((unit) => !unit.messages.some(hasText));
+  for (const unit of textless) {
+    const distance = (other: (typeof units)[number]) => Math.min(...unit.ids.flatMap((id) => other.ids.map((otherId) => Math.abs(id - otherId))));
+    const apart = (other: (typeof units)[number]) => Math.min(...unit.dates.flatMap((date) => other.dates.map((otherDate) => Math.abs(date - otherDate))));
+    // Its own text sits next to it and was posted at almost the same moment; the closest in time wins.
+    const partner = units
+      .filter((other) => other !== unit && other.origin === unit.origin && other.messages.some(hasText) && distance(other) <= 3 && apart(other) <= PAIR_SECONDS)
+      .sort((left, right) => apart(left) - apart(right) || distance(left) - distance(right))[0];
+    if (partner === undefined) continue;
+    partner.messages.push(...unit.messages);
+    partner.ids.push(...unit.ids);
+    unit.messages = [];
+  }
+  return units.filter((unit) => unit.messages.length > 0).map((unit) => unit.messages);
+}
+
+/** What arrived, for the log when a forward is refused: kinds and sizes, not the content. */
+function describeMaterial(messages: TgMessage[]): string {
+  const parts = messages.map((message) => {
+    const kinds = ["photo", "video", "animation", "document"].filter((key) => (message as unknown as Record<string, unknown>)[key] !== undefined);
+    const origin = message.forward_origin;
+    const where =
+      origin === undefined
+        ? "своё"
+        : origin.chat?.username !== undefined
+          ? `@${origin.chat.username}/${origin.message_id ?? "?"}`
+          : `${origin.type}${origin.chat === undefined ? "" : ` ${origin.chat.id}`}`;
+    const keys = Object.keys(message).filter((key) => !["message_id", "date", "chat", "from", "forward_origin"].includes(key));
+    return `${where}: текст ${(message.text ?? "").length}, подпись ${(message.caption ?? "").length}${kinds.length > 0 ? `, ${kinds.join("+")}` : ""}${message.media_group_id === undefined ? "" : ", альбом"}; поля: ${keys.join(",")}`;
+  });
+  return `${messages.length} сообщ. — ${parts.join(" | ")}`.slice(0, 900);
+}
+
 interface EditMode {
   storyId: number;
   mode: "instruction" | "text";
@@ -142,15 +247,29 @@ interface EditMode {
 export class BotController {
   private readonly engine: Engine;
   private editMode: EditMode | null = null;
-  private readonly albums = new Map<string, { messages: TgMessage[]; timer: ReturnType<typeof setTimeout> }>();
+  /**
+   * What the owner forwards arrives as separate updates: an album item by item,
+   * a channel's picture and its text as two messages, and after a lost
+   * connection in two batches seconds apart. Messages are gathered per chat
+   * until two seconds pass without a new one (at most eight in all), then
+   * sorted into posts together.
+   */
+  private readonly materialBuffers = new Map<
+    number,
+    { messages: TgMessage[]; startedAt: number; timer: ReturnType<typeof setTimeout>; reply: (html: string, keyboard?: InlineKeyboard) => Promise<unknown> }
+  >();
+  /** Batches being turned into posts right now; stopping waits for them. */
+  private readonly flushing = new Set<Promise<void>>();
+  /** Albums already taken as a post, so their late items join it: media_group_id -> story and when. */
+  private readonly recentAlbums = new Map<string, { storyId: number; at: number }>();
 
   constructor(engine: Engine) {
     this.engine = engine;
   }
 
   dispose(): void {
-    for (const album of this.albums.values()) clearTimeout(album.timer);
-    this.albums.clear();
+    for (const buffer of this.materialBuffers.values()) clearTimeout(buffer.timer);
+    this.materialBuffers.clear();
   }
 
   /** A short random mark of this copy of the service, kept in its database. */
@@ -569,25 +688,60 @@ export class BotController {
     }
     this.editMode = null;
 
-    if (message.media_group_id !== undefined) {
-      const key = `${chatId}:${message.media_group_id}`;
-      const existing = this.albums.get(key);
-      if (existing !== undefined) {
-        existing.messages.push(message);
-        return;
-      }
-      const timer = setTimeout(() => {
-        const album = this.albums.get(key);
-        this.albums.delete(key);
-        if (album === undefined) return;
-        this.acceptMaterial(album.messages, reply).catch((cause: unknown) => {
-          this.engine.log("error", "bot", `Не удалось принять альбом: ${errorMessage(cause)}`);
-        });
-      }, 1500);
-      this.albums.set(key, { messages: [message], timer });
-      return;
+    this.bufferMaterial(chatId, message, reply);
+  }
+
+  private bufferMaterial(chatId: number, message: TgMessage, reply: (html: string, keyboard?: InlineKeyboard) => Promise<unknown>): void {
+    let buffer = this.materialBuffers.get(chatId);
+    if (buffer === undefined) {
+      buffer = { messages: [], startedAt: Date.now(), timer: setTimeout(() => undefined, 0), reply };
+      this.materialBuffers.set(chatId, buffer);
     }
-    await this.acceptMaterial([message], reply);
+    clearTimeout(buffer.timer);
+    buffer.messages.push(message);
+    const album = buffer.messages.some((item) => item.media_group_id !== undefined);
+    const quiet = album ? ALBUM_QUIET_MS : MATERIAL_QUIET_MS;
+    const cap = album ? ALBUM_MAX_MS : MATERIAL_MAX_MS;
+    const wait = Math.max(0, Math.min(quiet, cap - (Date.now() - buffer.startedAt)));
+    buffer.timer = setTimeout(() => this.flushBuffer(chatId), wait);
+  }
+
+  private flushBuffer(chatId: number, signal?: AbortSignal): Promise<void> {
+    const done = this.materialBuffers.get(chatId);
+    this.materialBuffers.delete(chatId);
+    if (done === undefined) return Promise.resolve();
+    clearTimeout(done.timer);
+    const work = (async () => {
+      for (const unit of groupMaterial(done.messages)) {
+        await this.acceptUnit(unit, done.reply, signal).catch((cause: unknown) => {
+          this.engine.log("error", "bot", `Не удалось принять пересланное: ${errorMessage(cause)}`);
+        });
+      }
+    })();
+    this.flushing.add(work);
+    void work.finally(() => this.flushing.delete(work));
+    return work;
+  }
+
+  /** Answers everything still gathering, at once, before the bot stops: Telegram will not send it again. */
+  async flushPending(): Promise<void> {
+    const signal = AbortSignal.timeout(5000);
+    for (const chatId of [...this.materialBuffers.keys()]) void this.flushBuffer(chatId, signal);
+    await Promise.allSettled([...this.flushing]);
+  }
+
+  /** One post's messages: the late rest of an album already taken joins it quietly, anything else is new material. */
+  private async acceptUnit(unit: TgMessage[], reply: (html: string, keyboard?: InlineKeyboard) => Promise<unknown>, signal?: AbortSignal): Promise<void> {
+    const now = Date.now();
+    for (const [group, entry] of this.recentAlbums) if (now - entry.at > 3 * 60_000) this.recentAlbums.delete(group);
+    const group = unit.find((item) => item.media_group_id !== undefined)?.media_group_id;
+    const earlier = group === undefined ? undefined : this.recentAlbums.get(group);
+    if (earlier !== undefined && !unit.some(hasText)) {
+      const media = unit.map(mediaOf).filter((item): item is StoredMedia => item !== null);
+      if (this.engine.appendManualMedia(earlier.storyId, media)) return;
+    }
+    const storyId = await this.acceptMaterial(unit, reply, signal);
+    if (storyId !== null && group !== undefined) this.recentAlbums.set(group, { storyId, at: now });
   }
 
   private async handleCommand(
@@ -720,28 +874,51 @@ export class BotController {
   private async acceptMaterial(
     messages: TgMessage[],
     reply: (html: string, keyboard?: InlineKeyboard) => Promise<unknown>,
-  ): Promise<void> {
-    const ordered = [...messages].sort((left, right) => left.message_id - right.message_id);
+    signal?: AbortSignal,
+  ): Promise<number | null> {
+    const ordered = [...messages].sort((left, right) => originIdOf(left) - originIdOf(right));
     const withText = ordered.find((item) => (item.text ?? item.caption ?? "").trim() !== "") ?? (ordered[0] as TgMessage);
     const raw = withText.text ?? withText.caption ?? "";
-    const { text, links } = entitiesToPlain(raw, withText.entities ?? withText.caption_entities ?? []);
-    if (text.trim().length < 20) {
-      await reply("Здесь почти нет текста, писать пост не из чего. Перешлите пост с текстом или пришлите ссылку с описанием.");
-      return;
-    }
-    const media: StoredMedia[] = [];
-    for (const item of ordered) {
-      if (item.photo !== undefined && item.photo.length > 0) {
-        media.push({ kind: "photo", url: null, fileId: (item.photo[item.photo.length - 1] as { file_id: string }).file_id });
-      } else if (item.video !== undefined) {
-        media.push({ kind: "video", url: null, fileId: item.video.file_id });
+    let { text, links } = entitiesToPlain(raw, withText.entities ?? withText.caption_entities ?? []);
+    const media: StoredMedia[] = ordered.map(mediaOf).filter((item): item is StoredMedia => item !== null);
+    const firstOrigin = ordered.find((item) => item.forward_origin !== undefined)?.forward_origin;
+    const channelName = firstOrigin?.type === "channel" ? firstOrigin.chat?.username : undefined;
+    let originalId: number | null = null;
+    let lookupError: string | null = null;
+    if (text.trim().length < MIN_TEXT && channelName !== undefined) {
+      // Telegram gave the bot no text (or only the picture of a post): read the post itself in its channel.
+      const ids = ordered.map(originIdOf);
+      const original = await this.engine.findChannelPost(channelName, Math.min(...ids), Math.max(...ids), signal).catch((cause: unknown) => {
+        lookupError = errorMessage(cause);
+        return null;
+      });
+      if (original !== null && original.text.trim().length >= MIN_TEXT) {
+        text = original.text;
+        links = original.links;
+        originalId = original.id;
+        if (media.length === 0) media.push(...original.media);
       }
     }
-    const origin = withText.forward_origin;
+    if (text.trim().length < MIN_TEXT) {
+      this.engine.log(
+        "warn",
+        "manual",
+        `Пересланное не принято: нет текста${lookupError === null ? "" : ` (канал не открылся: ${lookupError})`}. Пришло: ${describeMaterial(ordered)}`,
+      );
+      await reply(
+        channelName === undefined
+          ? "Здесь почти нет текста, писать пост не из чего. Перешлите пост с текстом или пришлите ссылку с описанием."
+          : lookupError !== null
+            ? `В пересланном нет текста, а открыть пост в @${escapeHtml(channelName)} не удалось: ${escapeHtml(truncate(lookupError, 160))}. Перешлите пост вместе с текстом или пришлите ссылку с описанием.`
+            : `В пересланном нет текста, и в самом посте @${escapeHtml(channelName)} его нет. Перешлите пост вместе с текстом или пришлите ссылку с описанием.`,
+      );
+      return null;
+    }
+    const origin = withText.forward_origin ?? firstOrigin;
     const fromChannel = origin?.type === "channel" && origin.chat !== undefined;
     const username = fromChannel ? origin.chat?.username?.toLowerCase() : undefined;
     const sourceHandle = fromChannel ? (username ?? `c${Math.abs(origin.chat?.id ?? 0)}`) : "manual";
-    const msgId = fromChannel && origin.message_id !== undefined ? origin.message_id : withText.message_id;
+    const msgId = originalId ?? (fromChannel && origin.message_id !== undefined ? origin.message_id : withText.message_id);
     const result = this.engine.acceptManual({
       sourceHandle,
       msgId,
@@ -765,12 +942,13 @@ export class BotController {
         this.engine.kickPipeline();
         await reply(`Это уже ждёт решения как №${story.id}. Присылаю ещё раз.`);
       }
-      return;
+      return story.id;
     }
     const warning =
       result.similar === null
         ? ""
         : `\nПохожее уже было на канале: «${escapeHtml(truncate(result.similar.title, 100))}»${result.similar.published_url === null ? "" : ` ${escapeHtml(result.similar.published_url)}`}`;
     await reply(`Принял, готовлю пост №${result.storyId}.${warning}`);
+    return result.storyId;
   }
 }

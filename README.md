@@ -397,6 +397,8 @@ Found a vulnerability? See [SECURITY.md](SECURITY.md).
 | "Бот не может публиковать…" / "Бот не добавлен…" | Make the bot an administrator of the channel with the **Post messages** right. |
 | A source shows "не найден или у него выключен веб-просмотр" | The channel is private, renamed, or has the web preview off. |
 | No proposals for a while | Normal after a reset: only new posts count. `status` shows the last collection time; `collect` checks now. |
+| A forwarded post is refused for lack of text | The bot now gathers forwarded messages for two seconds (an album, or a picture and its text sent apart, become one post) and, if Telegram still gave no text, reads the post in its public channel. If it still refuses, the Status log says what arrived. |
+| "Another program is polling this bot" every couple of hours | Something else uses your bot token and steals some of the bot's updates. If you run no second copy, the token has leaked: revoke it in [@BotFather](https://t.me/BotFather) (`/mybots` → bot → *API Token* → *Revoke*) and paste the new one into the settings. |
 | `status` says the service is not running (script) | Start `start.bat` or `start.sh`; `status` reads what the running copy saved and notices when it stopped. |
 | `config check` lists placeholders | Replace every `PASTE_…`, `MODEL_FOR_…` and example channel with your own values. |
 | Model errors, pipeline paused | `llm-test` shows the exact error. In bb check `bb pool status`; with an API, check the key, address and model ids. |

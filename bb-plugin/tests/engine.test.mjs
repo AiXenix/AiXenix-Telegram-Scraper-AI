@@ -760,3 +760,83 @@ test("with a Telegram account, a large video and the whole album come from Teleg
   fakeAccount.failWith = null;
   config = { ...config, account: { apiId: null, apiHash: "", session: "", media: true } };
 });
+
+test("a forward whose text did not reach the bot is completed from the post in its channel", async () => {
+  // A channel we do not follow; its web preview has the post with text and a picture.
+  channels.omegafeed = [{ id: 500, minutesAgo: 30, photo: "https://cdn.test/o500.jpg", html: "Обсерватория Омега открыла онлайн-доступ к архиву снимков комет за двадцать лет наблюдений." }];
+  const before = toOwner(await mockState()).length;
+  await ownerMessage({
+    photo: [{ file_id: "fwd-o500-small", width: 90, height: 90 }, { file_id: "fwd-o500", width: 1280, height: 720 }],
+    forward_origin: { type: "channel", chat: { id: -100700, type: "channel", username: "omegafeed" }, message_id: 500, date: Math.floor(now / 1000) - 1800 },
+  });
+  const accepted = await until(async () => toOwner(await mockState()).slice(before).find((m) => /Принял, готовлю пост №\d+/u.test(m.visible)), "accepted with the channel's text", 10_000);
+  const id = Number(/№(\d+)/u.exec(accepted.visible)[1]);
+  const post = store.postsOfStory(id)[0];
+  assert.match(post.text, /архиву снимков комет/u);
+  assert.equal(JSON.parse(post.media_json)[0].fileId, "fwd-o500", "the forwarded picture is kept");
+  assert.equal(post.msg_id, 500);
+  await engine.decide(id, "reject", { reason: "не по теме" });
+});
+
+test("a picture and its text forwarded as two messages become one post", async () => {
+  const before = toOwner(await mockState()).length;
+  const origin = (messageId) => ({ type: "channel", chat: { id: -100701, type: "channel", username: "sigmafeed" }, message_id: messageId, date: Math.floor(now / 1000) - 900 });
+  await ownerMessage({ text: "Лаборатория Сигма показала прототип солнечной батареи, которая работает в пасмурную погоду.", forward_origin: origin(610) });
+  await ownerMessage({ photo: [{ file_id: "fwd-s611", width: 1280, height: 720 }], forward_origin: origin(611) });
+  const accepted = await until(async () => toOwner(await mockState()).slice(before).find((m) => /Принял, готовлю пост №\d+/u.test(m.visible)), "one post accepted", 10_000);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const replies = toOwner(await mockState()).slice(before).filter((m) => /Принял|почти нет текста|нет текста/u.test(m.visible));
+  assert.equal(replies.length, 1, "one answer for the pair, no 'no text'");
+  const id = Number(/№(\d+)/u.exec(accepted.visible)[1]);
+  const post = store.postsOfStory(id)[0];
+  assert.match(post.text, /солнечной батареи/u);
+  assert.deepEqual(JSON.parse(post.media_json).map((item) => item.fileId), ["fwd-s611"]);
+  await engine.decide(id, "reject", { reason: "не по теме" });
+});
+
+test("an album that arrives item by item is taken as one post", async () => {
+  const before = toOwner(await mockState()).length;
+  const origin = (messageId) => ({ type: "channel", chat: { id: -100702, type: "channel", username: "taufeed" }, message_id: messageId, date: Math.floor(now / 1000) - 600 });
+  await ownerMessage({ media_group_id: "tau-album", photo: [{ file_id: "fwd-t1", width: 1280, height: 720 }], forward_origin: origin(701) });
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  await ownerMessage({ media_group_id: "tau-album", video: { file_id: "fwd-t2" }, caption: "Студия Тау выпустила короткометражку, полностью нарисованную нейросетью по раскадровкам режиссёра.", forward_origin: origin(702) });
+  const accepted = await until(async () => toOwner(await mockState()).slice(before).find((m) => /Принял, готовлю пост №\d+/u.test(m.visible)), "album accepted", 10_000);
+  const id = Number(/№(\d+)/u.exec(accepted.visible)[1]);
+  assert.deepEqual(JSON.parse(store.postsOfStory(id)[0].media_json).map((item) => item.fileId), ["fwd-t1", "fwd-t2"]);
+  assert.equal(toOwner(await mockState()).slice(before).filter((m) => /нет текста/u.test(m.visible)).length, 0);
+  await engine.decide(id, "reject", { reason: "не по теме" });
+});
+
+test("a forward with no text anywhere is refused with the reason, and the log says what came", async () => {
+  const before = toOwner(await mockState()).length;
+  await ownerMessage({ photo: [{ file_id: "fwd-x", width: 1280, height: 720 }], forward_origin: { type: "hidden_user", sender_user_name: "Someone", date: Math.floor(now / 1000) - 60 } });
+  await until(async () => toOwner(await mockState()).slice(before).find((m) => /почти нет текста/u.test(m.visible)), "refusal", 10_000);
+  const event = store.db.prepare("SELECT message FROM events WHERE kind = 'manual' AND message LIKE 'Пересланное не принято%' ORDER BY id DESC").get();
+  assert.match(event.message, /hidden_user: текст 0, подпись 0, photo/u);
+});
+
+test("a forwarded post without text never borrows a neighbour's text", async () => {
+  channels.kappafeed = [
+    { id: 800, minutesAgo: 20, html: "Совсем другая новость про запуск спутника связи на орбиту, подробности у агентства." },
+    { id: 801, minutesAgo: 19, photo: "https://cdn.test/k801.jpg", html: "" },
+  ];
+  const before = toOwner(await mockState()).length;
+  await ownerMessage({ photo: [{ file_id: "fwd-k801", width: 1280, height: 720 }], forward_origin: { type: "channel", chat: { id: -100703, type: "channel", username: "kappafeed" }, message_id: 801, date: Math.floor(now / 1000) - 1140 } });
+  const refusal = await until(async () => toOwner(await mockState()).slice(before).find((m) => /нет текста/u.test(m.visible)), "refused", 10_000);
+  assert.match(refusal.visible, /в самом посте @kappafeed его нет/u);
+  assert.equal(toOwner(await mockState()).slice(before).filter((m) => /Принял/u.test(m.visible)).length, 0);
+});
+
+test("the rest of an album that arrives late joins the post quietly", async () => {
+  const before = toOwner(await mockState()).length;
+  const origin = (messageId) => ({ type: "channel", chat: { id: -100704, type: "channel", username: "lambdafeed" }, message_id: messageId, date: Math.floor(now / 1000) - 300 });
+  await ownerMessage({ media_group_id: "lambda-album", photo: [{ file_id: "fwd-l1", width: 1280, height: 720 }], caption: "Студия Лямбда показала трейлер игры про исследование океана на далёкой планете.", forward_origin: origin(901) });
+  const accepted = await until(async () => toOwner(await mockState()).slice(before).find((m) => /Принял, готовлю пост №\d+/u.test(m.visible)), "first part accepted", 12_000);
+  const id = Number(/№(\d+)/u.exec(accepted.visible)[1]);
+  await ownerMessage({ media_group_id: "lambda-album", photo: [{ file_id: "fwd-l2", width: 1280, height: 720 }], forward_origin: origin(902) });
+  await until(() => JSON.parse(store.postsOfStory(id)[0].media_json).length === 2, "late item joined", 12_000);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const replies = toOwner(await mockState()).slice(before).filter((m) => /Принял|нет текста|ждёт решения/u.test(m.visible));
+  assert.equal(replies.length, 1, "no second answer for the late part");
+  await engine.decide(id, "reject", { reason: "не по теме" });
+});

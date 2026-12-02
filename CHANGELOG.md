@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-02
+
+### Fixed
+
+- Forwarded posts that have text and media were sometimes refused with "almost no text". The bot now gathers forwarded messages for two seconds and sorts them into posts: an album, even one that arrives in parts after a lost connection, is one post, and a picture forwarded apart from its text joins that text. If Telegram still gives the bot no text, it reads the post in its public channel. A refusal now records in the log what arrived (kinds and sizes, not content).
+- A picture joins only the text posted at the same moment next to it; forwards from different people are never merged; a forward with no text anywhere is refused instead of borrowing a neighbouring post's text.
+- The rest of an album that arrives late joins the post already taken, without a second answer.
+- Forwards still being gathered when the bot stops are answered first instead of being lost.
+- GIFs and files in hand-forwarded posts are kept.
+
+### Changed
+
+- The "another program is polling this bot" warning now points out that the token may have leaked and how to replace it.
+
 ## [1.2.0] - 2026-11-23
 
 ### Added
@@ -51,7 +65,8 @@ First public release. The repository was briefly published as `AiXenix-Telegram-
 - Clean start (reset) from the admin page, `bb newsdesk reset --yes` and `newsdesk reset --yes`.
 - Tests: unit tests, an end-to-end scenario with a strict fake Telegram, and a live scenario script.
 
-[Unreleased]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/releases/tag/v1.0.0

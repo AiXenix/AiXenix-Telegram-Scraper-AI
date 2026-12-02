@@ -979,6 +979,44 @@ export class Engine {
    * Takes a post the owner sent or forwarded to the bot and puts it at the
    * front of the queue. Returns what happened so the bot can answer.
    */
+  /**
+   * A public channel's post read through its web preview: for a forward that
+   * reached the bot without its text. An album shows there under the id of its
+   * first item, so the post may start a little before the forwarded ids.
+   */
+  async findChannelPost(
+    handle: string,
+    minId: number,
+    maxId: number,
+    signal?: AbortSignal,
+  ): Promise<{ id: number; text: string; links: string[]; media: StoredMedia[] } | null> {
+    const timeout = AbortSignal.timeout(20_000);
+    const page = await pageFetcher(this.platform.fetch)(handle.toLowerCase(), { before: maxId + 1, signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) });
+    const inRange = page.posts.filter((post) => post.id >= minId && post.id <= maxId);
+    // The forwarded post itself is on the page: its text or nothing, never a neighbour's.
+    // Only an album shows under an earlier id, that of its first item, and only if it can reach the forwarded ids.
+    const post =
+      inRange.length > 0
+        ? inRange.find((item) => item.text.trim() !== "")
+        : [...page.posts].reverse().find((item) => item.id < minId && item.media.length > 1 && item.id + item.media.length - 1 >= minId);
+    if (post === undefined) return null;
+    return { id: post.id, text: post.text, links: post.links, media: post.media.map((item) => ({ kind: item.kind, url: item.url, thumb: item.thumb })) };
+  }
+
+  /** Adds media that arrived late (the rest of an album) to a hand-sent post that is already queued. */
+  appendManualMedia(storyId: number, media: StoredMedia[]): boolean {
+    const post = this.store.postsOfStory(storyId)[0];
+    if (post === undefined || media.length === 0) return false;
+    const current = parseMedia(post.media_json);
+    const known = new Set(current.map((item) => item.fileId ?? item.url));
+    const added = media.filter((item) => !known.has(item.fileId ?? item.url));
+    if (added.length === 0) return true;
+    this.store.db.prepare("UPDATE posts SET media_json = ? WHERE id = ?").run(JSON.stringify([...current, ...added].slice(0, 10)), post.id);
+    this.log("info", "manual", `К сюжету №${storyId} добавлено медиа, пришедшее позже: ${added.length}`, storyId);
+    this.platform.changed();
+    return true;
+  }
+
   acceptManual(input: {
     sourceHandle: string;
     msgId: number;
@@ -1186,7 +1224,7 @@ export class Engine {
     if (!hasToken) problems.push("Не задан токен бота (telegram.botToken): предложения некуда присылать, публиковать нечем.");
     else if (runtime.botState === "bad_token") problems.push("Telegram не принимает токен бота. Проверьте telegram.botToken: его выдаёт @BotFather.");
     else if (runtime.botState === "conflict") {
-      problems.push("Этого бота уже опрашивает другая программа (вторая копия сервиса или старый скрипт). Оставьте одну.");
+      problems.push("Этого бота уже опрашивает другая программа (вторая копия сервиса или старый скрипт). Оставьте одну. Если второй копии у вас нет, токен бота мог утечь: смените его в @BotFather (/revoke) и вставьте новый в настройки.");
     } else if (runtime.botState === "error") {
       problems.push(`Нет связи с Telegram: ${runtime.botDetail ?? "ошибка"}.${this.platform.runtime === "standalone" ? " Если Telegram заблокирован, укажите network.proxy." : ""}`);
     }
@@ -1353,6 +1391,8 @@ export class Engine {
       await this.botLoop(signal);
     } finally {
       this.runsBot = false;
+      // Forwards still gathering are already acknowledged to Telegram: answer them before stopping.
+      await this.bot.flushPending().catch(() => undefined);
       this.bot.dispose();
       await this.closeAccount();
       await this.login?.flow.cancel();
@@ -1421,7 +1461,7 @@ export class Engine {
             this.botState === "bad_token"
               ? `Telegram не принимает токен бота (${this.botDetail}). Проверьте telegram.botToken: его выдаёт @BotFather.`
               : this.botState === "conflict"
-                ? "Этого бота уже опрашивает другая программа (вторая копия сервиса или старый скрипт). Оставьте одну."
+                ? "Этого бота уже опрашивает другая программа (вторая копия сервиса или старый скрипт). Оставьте одну. Если второй копии у вас нет, токен бота мог утечь: смените его в @BotFather (/revoke) и вставьте новый в настройки."
                 : `Нет связи с Telegram: ${this.botDetail}.${this.platform.runtime === "standalone" ? " Если Telegram заблокирован, укажите network.proxy." : ""}`;
           this.log("warn", "bot", `Бот: ${advice}`);
           this.saveRuntime();

@@ -1,4 +1,4 @@
-// AiXenix Telegram Scraper AI 1.2.0, standalone build. Generated from bb-plugin/; do not edit by hand.
+// AiXenix Telegram Scraper AI 1.2.1, standalone build. Generated from bb-plugin/; do not edit by hand.
 import { createRequire as __createRequire } from "node:module";
 const require = __createRequire(import.meta.url);
 var __create = Object.create;
@@ -89529,16 +89529,97 @@ function reasonKeyboard(storyId, tag) {
     REJECT_REASONS.slice(2).map((reason, index2) => ({ text: reason, callback_data: `rr:${storyId}:${index2 + 2}@${tag}` }))
   ];
 }
+var MATERIAL_QUIET_MS = 2e3;
+var MATERIAL_MAX_MS = 8e3;
+var ALBUM_QUIET_MS = 6500;
+var ALBUM_MAX_MS = 2e4;
+var MIN_TEXT = 20;
+var PAIR_SECONDS = 180;
+function originOf(message) {
+  const origin = message.forward_origin;
+  if (origin === void 0) return "self";
+  if (origin.type === "channel" && origin.chat !== void 0) return `channel:${origin.chat.id}`;
+  if (origin.type === "chat" && origin.sender_chat !== void 0) return `chat:${origin.sender_chat.id}`;
+  if (origin.type === "user" && origin.sender_user !== void 0) return `user:${origin.sender_user.id}`;
+  if (origin.type === "hidden_user" && origin.sender_user_name !== void 0) return `hidden:${origin.sender_user_name}`;
+  return `unknown:${message.message_id}`;
+}
+function originDateOf(message) {
+  return message.forward_origin?.date ?? message.date;
+}
+function originIdOf(message) {
+  return message.forward_origin?.message_id ?? message.message_id;
+}
+function hasText(message) {
+  return (message.text ?? message.caption ?? "").trim().length >= MIN_TEXT;
+}
+function mediaOf(message) {
+  if (message.photo !== void 0 && message.photo.length > 0) {
+    return { kind: "photo", url: null, fileId: message.photo[message.photo.length - 1].file_id };
+  }
+  if (message.video !== void 0) return { kind: "video", url: null, fileId: message.video.file_id };
+  if (message.animation !== void 0) return { kind: "animation", url: null, fileId: message.animation.file_id };
+  if (message.document !== void 0) return { kind: "document", url: null, fileId: message.document.file_id };
+  return null;
+}
+function groupMaterial(messages) {
+  const units = [];
+  const albums = /* @__PURE__ */ new Map();
+  for (const message of messages) {
+    const album = message.media_group_id === void 0 ? void 0 : albums.get(message.media_group_id);
+    if (album !== void 0) {
+      album.messages.push(message);
+      album.ids.push(originIdOf(message));
+      album.dates.push(originDateOf(message));
+      continue;
+    }
+    const unit = { messages: [message], origin: originOf(message), ids: [originIdOf(message)], dates: [originDateOf(message)] };
+    units.push(unit);
+    if (message.media_group_id !== void 0) albums.set(message.media_group_id, unit);
+  }
+  const textless = units.filter((unit) => !unit.messages.some(hasText));
+  for (const unit of textless) {
+    const distance = (other) => Math.min(...unit.ids.flatMap((id) => other.ids.map((otherId) => Math.abs(id - otherId))));
+    const apart = (other) => Math.min(...unit.dates.flatMap((date5) => other.dates.map((otherDate) => Math.abs(date5 - otherDate))));
+    const partner = units.filter((other) => other !== unit && other.origin === unit.origin && other.messages.some(hasText) && distance(other) <= 3 && apart(other) <= PAIR_SECONDS).sort((left, right) => apart(left) - apart(right) || distance(left) - distance(right))[0];
+    if (partner === void 0) continue;
+    partner.messages.push(...unit.messages);
+    partner.ids.push(...unit.ids);
+    unit.messages = [];
+  }
+  return units.filter((unit) => unit.messages.length > 0).map((unit) => unit.messages);
+}
+function describeMaterial(messages) {
+  const parts = messages.map((message) => {
+    const kinds = ["photo", "video", "animation", "document"].filter((key) => message[key] !== void 0);
+    const origin = message.forward_origin;
+    const where = origin === void 0 ? "\u0441\u0432\u043E\u0451" : origin.chat?.username !== void 0 ? `@${origin.chat.username}/${origin.message_id ?? "?"}` : `${origin.type}${origin.chat === void 0 ? "" : ` ${origin.chat.id}`}`;
+    const keys = Object.keys(message).filter((key) => !["message_id", "date", "chat", "from", "forward_origin"].includes(key));
+    return `${where}: \u0442\u0435\u043A\u0441\u0442 ${(message.text ?? "").length}, \u043F\u043E\u0434\u043F\u0438\u0441\u044C ${(message.caption ?? "").length}${kinds.length > 0 ? `, ${kinds.join("+")}` : ""}${message.media_group_id === void 0 ? "" : ", \u0430\u043B\u044C\u0431\u043E\u043C"}; \u043F\u043E\u043B\u044F: ${keys.join(",")}`;
+  });
+  return `${messages.length} \u0441\u043E\u043E\u0431\u0449. \u2014 ${parts.join(" | ")}`.slice(0, 900);
+}
 var BotController = class {
   engine;
   editMode = null;
-  albums = /* @__PURE__ */ new Map();
+  /**
+   * What the owner forwards arrives as separate updates: an album item by item,
+   * a channel's picture and its text as two messages, and after a lost
+   * connection in two batches seconds apart. Messages are gathered per chat
+   * until two seconds pass without a new one (at most eight in all), then
+   * sorted into posts together.
+   */
+  materialBuffers = /* @__PURE__ */ new Map();
+  /** Batches being turned into posts right now; stopping waits for them. */
+  flushing = /* @__PURE__ */ new Set();
+  /** Albums already taken as a post, so their late items join it: media_group_id -> story and when. */
+  recentAlbums = /* @__PURE__ */ new Map();
   constructor(engine) {
     this.engine = engine;
   }
   dispose() {
-    for (const album of this.albums.values()) clearTimeout(album.timer);
-    this.albums.clear();
+    for (const buffer of this.materialBuffers.values()) clearTimeout(buffer.timer);
+    this.materialBuffers.clear();
   }
   /** A short random mark of this copy of the service, kept in its database. */
   tag() {
@@ -89920,25 +90001,56 @@ ${HELP}`);
       return;
     }
     this.editMode = null;
-    if (message.media_group_id !== void 0) {
-      const key = `${chatId}:${message.media_group_id}`;
-      const existing = this.albums.get(key);
-      if (existing !== void 0) {
-        existing.messages.push(message);
-        return;
-      }
-      const timer = setTimeout(() => {
-        const album = this.albums.get(key);
-        this.albums.delete(key);
-        if (album === void 0) return;
-        this.acceptMaterial(album.messages, reply).catch((cause) => {
-          this.engine.log("error", "bot", `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u0438\u043D\u044F\u0442\u044C \u0430\u043B\u044C\u0431\u043E\u043C: ${errorMessage(cause)}`);
-        });
-      }, 1500);
-      this.albums.set(key, { messages: [message], timer });
-      return;
+    this.bufferMaterial(chatId, message, reply);
+  }
+  bufferMaterial(chatId, message, reply) {
+    let buffer = this.materialBuffers.get(chatId);
+    if (buffer === void 0) {
+      buffer = { messages: [], startedAt: Date.now(), timer: setTimeout(() => void 0, 0), reply };
+      this.materialBuffers.set(chatId, buffer);
     }
-    await this.acceptMaterial([message], reply);
+    clearTimeout(buffer.timer);
+    buffer.messages.push(message);
+    const album = buffer.messages.some((item) => item.media_group_id !== void 0);
+    const quiet = album ? ALBUM_QUIET_MS : MATERIAL_QUIET_MS;
+    const cap = album ? ALBUM_MAX_MS : MATERIAL_MAX_MS;
+    const wait = Math.max(0, Math.min(quiet, cap - (Date.now() - buffer.startedAt)));
+    buffer.timer = setTimeout(() => this.flushBuffer(chatId), wait);
+  }
+  flushBuffer(chatId, signal) {
+    const done = this.materialBuffers.get(chatId);
+    this.materialBuffers.delete(chatId);
+    if (done === void 0) return Promise.resolve();
+    clearTimeout(done.timer);
+    const work = (async () => {
+      for (const unit of groupMaterial(done.messages)) {
+        await this.acceptUnit(unit, done.reply, signal).catch((cause) => {
+          this.engine.log("error", "bot", `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u0438\u043D\u044F\u0442\u044C \u043F\u0435\u0440\u0435\u0441\u043B\u0430\u043D\u043D\u043E\u0435: ${errorMessage(cause)}`);
+        });
+      }
+    })();
+    this.flushing.add(work);
+    void work.finally(() => this.flushing.delete(work));
+    return work;
+  }
+  /** Answers everything still gathering, at once, before the bot stops: Telegram will not send it again. */
+  async flushPending() {
+    const signal = AbortSignal.timeout(5e3);
+    for (const chatId of [...this.materialBuffers.keys()]) void this.flushBuffer(chatId, signal);
+    await Promise.allSettled([...this.flushing]);
+  }
+  /** One post's messages: the late rest of an album already taken joins it quietly, anything else is new material. */
+  async acceptUnit(unit, reply, signal) {
+    const now = Date.now();
+    for (const [group2, entry] of this.recentAlbums) if (now - entry.at > 3 * 6e4) this.recentAlbums.delete(group2);
+    const group = unit.find((item) => item.media_group_id !== void 0)?.media_group_id;
+    const earlier = group === void 0 ? void 0 : this.recentAlbums.get(group);
+    if (earlier !== void 0 && !unit.some(hasText)) {
+      const media = unit.map(mediaOf).filter((item) => item !== null);
+      if (this.engine.appendManualMedia(earlier.storyId, media)) return;
+    }
+    const storyId = await this.acceptMaterial(unit, reply, signal);
+    if (storyId !== null && group !== void 0) this.recentAlbums.set(group, { storyId, at: now });
   }
   async handleCommand(text3, reply, signal) {
     const [rawCommand, ...rest] = text3.split(/\s+/u);
@@ -90062,28 +90174,45 @@ ${failed.join("\n")}`);
     }
   }
   /** One message, or the messages of one album, sent or forwarded by the owner as material for a post. */
-  async acceptMaterial(messages, reply) {
-    const ordered = [...messages].sort((left, right) => left.message_id - right.message_id);
+  async acceptMaterial(messages, reply, signal) {
+    const ordered = [...messages].sort((left, right) => originIdOf(left) - originIdOf(right));
     const withText = ordered.find((item) => (item.text ?? item.caption ?? "").trim() !== "") ?? ordered[0];
     const raw = withText.text ?? withText.caption ?? "";
-    const { text: text3, links } = entitiesToPlain(raw, withText.entities ?? withText.caption_entities ?? []);
-    if (text3.trim().length < 20) {
-      await reply("\u0417\u0434\u0435\u0441\u044C \u043F\u043E\u0447\u0442\u0438 \u043D\u0435\u0442 \u0442\u0435\u043A\u0441\u0442\u0430, \u043F\u0438\u0441\u0430\u0442\u044C \u043F\u043E\u0441\u0442 \u043D\u0435 \u0438\u0437 \u0447\u0435\u0433\u043E. \u041F\u0435\u0440\u0435\u0448\u043B\u0438\u0442\u0435 \u043F\u043E\u0441\u0442 \u0441 \u0442\u0435\u043A\u0441\u0442\u043E\u043C \u0438\u043B\u0438 \u043F\u0440\u0438\u0448\u043B\u0438\u0442\u0435 \u0441\u0441\u044B\u043B\u043A\u0443 \u0441 \u043E\u043F\u0438\u0441\u0430\u043D\u0438\u0435\u043C.");
-      return;
-    }
-    const media = [];
-    for (const item of ordered) {
-      if (item.photo !== void 0 && item.photo.length > 0) {
-        media.push({ kind: "photo", url: null, fileId: item.photo[item.photo.length - 1].file_id });
-      } else if (item.video !== void 0) {
-        media.push({ kind: "video", url: null, fileId: item.video.file_id });
+    let { text: text3, links } = entitiesToPlain(raw, withText.entities ?? withText.caption_entities ?? []);
+    const media = ordered.map(mediaOf).filter((item) => item !== null);
+    const firstOrigin = ordered.find((item) => item.forward_origin !== void 0)?.forward_origin;
+    const channelName = firstOrigin?.type === "channel" ? firstOrigin.chat?.username : void 0;
+    let originalId = null;
+    let lookupError = null;
+    if (text3.trim().length < MIN_TEXT && channelName !== void 0) {
+      const ids = ordered.map(originIdOf);
+      const original = await this.engine.findChannelPost(channelName, Math.min(...ids), Math.max(...ids), signal).catch((cause) => {
+        lookupError = errorMessage(cause);
+        return null;
+      });
+      if (original !== null && original.text.trim().length >= MIN_TEXT) {
+        text3 = original.text;
+        links = original.links;
+        originalId = original.id;
+        if (media.length === 0) media.push(...original.media);
       }
     }
-    const origin = withText.forward_origin;
+    if (text3.trim().length < MIN_TEXT) {
+      this.engine.log(
+        "warn",
+        "manual",
+        `\u041F\u0435\u0440\u0435\u0441\u043B\u0430\u043D\u043D\u043E\u0435 \u043D\u0435 \u043F\u0440\u0438\u043D\u044F\u0442\u043E: \u043D\u0435\u0442 \u0442\u0435\u043A\u0441\u0442\u0430${lookupError === null ? "" : ` (\u043A\u0430\u043D\u0430\u043B \u043D\u0435 \u043E\u0442\u043A\u0440\u044B\u043B\u0441\u044F: ${lookupError})`}. \u041F\u0440\u0438\u0448\u043B\u043E: ${describeMaterial(ordered)}`
+      );
+      await reply(
+        channelName === void 0 ? "\u0417\u0434\u0435\u0441\u044C \u043F\u043E\u0447\u0442\u0438 \u043D\u0435\u0442 \u0442\u0435\u043A\u0441\u0442\u0430, \u043F\u0438\u0441\u0430\u0442\u044C \u043F\u043E\u0441\u0442 \u043D\u0435 \u0438\u0437 \u0447\u0435\u0433\u043E. \u041F\u0435\u0440\u0435\u0448\u043B\u0438\u0442\u0435 \u043F\u043E\u0441\u0442 \u0441 \u0442\u0435\u043A\u0441\u0442\u043E\u043C \u0438\u043B\u0438 \u043F\u0440\u0438\u0448\u043B\u0438\u0442\u0435 \u0441\u0441\u044B\u043B\u043A\u0443 \u0441 \u043E\u043F\u0438\u0441\u0430\u043D\u0438\u0435\u043C." : lookupError !== null ? `\u0412 \u043F\u0435\u0440\u0435\u0441\u043B\u0430\u043D\u043D\u043E\u043C \u043D\u0435\u0442 \u0442\u0435\u043A\u0441\u0442\u0430, \u0430 \u043E\u0442\u043A\u0440\u044B\u0442\u044C \u043F\u043E\u0441\u0442 \u0432 @${escapeHtml(channelName)} \u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C: ${escapeHtml(truncate(lookupError, 160))}. \u041F\u0435\u0440\u0435\u0448\u043B\u0438\u0442\u0435 \u043F\u043E\u0441\u0442 \u0432\u043C\u0435\u0441\u0442\u0435 \u0441 \u0442\u0435\u043A\u0441\u0442\u043E\u043C \u0438\u043B\u0438 \u043F\u0440\u0438\u0448\u043B\u0438\u0442\u0435 \u0441\u0441\u044B\u043B\u043A\u0443 \u0441 \u043E\u043F\u0438\u0441\u0430\u043D\u0438\u0435\u043C.` : `\u0412 \u043F\u0435\u0440\u0435\u0441\u043B\u0430\u043D\u043D\u043E\u043C \u043D\u0435\u0442 \u0442\u0435\u043A\u0441\u0442\u0430, \u0438 \u0432 \u0441\u0430\u043C\u043E\u043C \u043F\u043E\u0441\u0442\u0435 @${escapeHtml(channelName)} \u0435\u0433\u043E \u043D\u0435\u0442. \u041F\u0435\u0440\u0435\u0448\u043B\u0438\u0442\u0435 \u043F\u043E\u0441\u0442 \u0432\u043C\u0435\u0441\u0442\u0435 \u0441 \u0442\u0435\u043A\u0441\u0442\u043E\u043C \u0438\u043B\u0438 \u043F\u0440\u0438\u0448\u043B\u0438\u0442\u0435 \u0441\u0441\u044B\u043B\u043A\u0443 \u0441 \u043E\u043F\u0438\u0441\u0430\u043D\u0438\u0435\u043C.`
+      );
+      return null;
+    }
+    const origin = withText.forward_origin ?? firstOrigin;
     const fromChannel = origin?.type === "channel" && origin.chat !== void 0;
     const username = fromChannel ? origin.chat?.username?.toLowerCase() : void 0;
     const sourceHandle = fromChannel ? username ?? `c${Math.abs(origin.chat?.id ?? 0)}` : "manual";
-    const msgId = fromChannel && origin.message_id !== void 0 ? origin.message_id : withText.message_id;
+    const msgId = originalId ?? (fromChannel && origin.message_id !== void 0 ? origin.message_id : withText.message_id);
     const result = this.engine.acceptManual({
       sourceHandle,
       msgId,
@@ -90108,11 +90237,12 @@ ${failed.join("\n")}`);
         this.engine.kickPipeline();
         await reply(`\u042D\u0442\u043E \u0443\u0436\u0435 \u0436\u0434\u0451\u0442 \u0440\u0435\u0448\u0435\u043D\u0438\u044F \u043A\u0430\u043A \u2116${story.id}. \u041F\u0440\u0438\u0441\u044B\u043B\u0430\u044E \u0435\u0449\u0451 \u0440\u0430\u0437.`);
       }
-      return;
+      return story.id;
     }
     const warning = result.similar === null ? "" : `
 \u041F\u043E\u0445\u043E\u0436\u0435\u0435 \u0443\u0436\u0435 \u0431\u044B\u043B\u043E \u043D\u0430 \u043A\u0430\u043D\u0430\u043B\u0435: \xAB${escapeHtml(truncate(result.similar.title, 100))}\xBB${result.similar.published_url === null ? "" : ` ${escapeHtml(result.similar.published_url)}`}`;
     await reply(`\u041F\u0440\u0438\u043D\u044F\u043B, \u0433\u043E\u0442\u043E\u0432\u043B\u044E \u043F\u043E\u0441\u0442 \u2116${result.storyId}.${warning}`);
+    return result.storyId;
   }
 };
 
@@ -105556,6 +105686,32 @@ var Engine = class {
    * Takes a post the owner sent or forwarded to the bot and puts it at the
    * front of the queue. Returns what happened so the bot can answer.
    */
+  /**
+   * A public channel's post read through its web preview: for a forward that
+   * reached the bot without its text. An album shows there under the id of its
+   * first item, so the post may start a little before the forwarded ids.
+   */
+  async findChannelPost(handle, minId, maxId, signal) {
+    const timeout = AbortSignal.timeout(2e4);
+    const page = await pageFetcher(this.platform.fetch)(handle.toLowerCase(), { before: maxId + 1, signal: signal === void 0 ? timeout : AbortSignal.any([signal, timeout]) });
+    const inRange = page.posts.filter((post2) => post2.id >= minId && post2.id <= maxId);
+    const post = inRange.length > 0 ? inRange.find((item) => item.text.trim() !== "") : [...page.posts].reverse().find((item) => item.id < minId && item.media.length > 1 && item.id + item.media.length - 1 >= minId);
+    if (post === void 0) return null;
+    return { id: post.id, text: post.text, links: post.links, media: post.media.map((item) => ({ kind: item.kind, url: item.url, thumb: item.thumb })) };
+  }
+  /** Adds media that arrived late (the rest of an album) to a hand-sent post that is already queued. */
+  appendManualMedia(storyId, media) {
+    const post = this.store.postsOfStory(storyId)[0];
+    if (post === void 0 || media.length === 0) return false;
+    const current = parseMedia(post.media_json);
+    const known = new Set(current.map((item) => item.fileId ?? item.url));
+    const added = media.filter((item) => !known.has(item.fileId ?? item.url));
+    if (added.length === 0) return true;
+    this.store.db.prepare("UPDATE posts SET media_json = ? WHERE id = ?").run(JSON.stringify([...current, ...added].slice(0, 10)), post.id);
+    this.log("info", "manual", `\u041A \u0441\u044E\u0436\u0435\u0442\u0443 \u2116${storyId} \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043E \u043C\u0435\u0434\u0438\u0430, \u043F\u0440\u0438\u0448\u0435\u0434\u0448\u0435\u0435 \u043F\u043E\u0437\u0436\u0435: ${added.length}`, storyId);
+    this.platform.changed();
+    return true;
+  }
   acceptManual(input2) {
     const sameMessage = this.store.getPostByRef(input2.sourceHandle, input2.msgId);
     const twin = sameMessage?.story_id != null ? sameMessage : this.store.findPostByFingerprint(input2.fingerprint, -1);
@@ -105720,7 +105876,7 @@ var Engine = class {
     if (!hasToken) problems.push("\u041D\u0435 \u0437\u0430\u0434\u0430\u043D \u0442\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430 (telegram.botToken): \u043F\u0440\u0435\u0434\u043B\u043E\u0436\u0435\u043D\u0438\u044F \u043D\u0435\u043A\u0443\u0434\u0430 \u043F\u0440\u0438\u0441\u044B\u043B\u0430\u0442\u044C, \u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u0442\u044C \u043D\u0435\u0447\u0435\u043C.");
     else if (runtime.botState === "bad_token") problems.push("Telegram \u043D\u0435 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u0435\u0442 \u0442\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 telegram.botToken: \u0435\u0433\u043E \u0432\u044B\u0434\u0430\u0451\u0442 @BotFather.");
     else if (runtime.botState === "conflict") {
-      problems.push("\u042D\u0442\u043E\u0433\u043E \u0431\u043E\u0442\u0430 \u0443\u0436\u0435 \u043E\u043F\u0440\u0430\u0448\u0438\u0432\u0430\u0435\u0442 \u0434\u0440\u0443\u0433\u0430\u044F \u043F\u0440\u043E\u0433\u0440\u0430\u043C\u043C\u0430 (\u0432\u0442\u043E\u0440\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u0441\u0435\u0440\u0432\u0438\u0441\u0430 \u0438\u043B\u0438 \u0441\u0442\u0430\u0440\u044B\u0439 \u0441\u043A\u0440\u0438\u043F\u0442). \u041E\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043E\u0434\u043D\u0443.");
+      problems.push("\u042D\u0442\u043E\u0433\u043E \u0431\u043E\u0442\u0430 \u0443\u0436\u0435 \u043E\u043F\u0440\u0430\u0448\u0438\u0432\u0430\u0435\u0442 \u0434\u0440\u0443\u0433\u0430\u044F \u043F\u0440\u043E\u0433\u0440\u0430\u043C\u043C\u0430 (\u0432\u0442\u043E\u0440\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u0441\u0435\u0440\u0432\u0438\u0441\u0430 \u0438\u043B\u0438 \u0441\u0442\u0430\u0440\u044B\u0439 \u0441\u043A\u0440\u0438\u043F\u0442). \u041E\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043E\u0434\u043D\u0443. \u0415\u0441\u043B\u0438 \u0432\u0442\u043E\u0440\u043E\u0439 \u043A\u043E\u043F\u0438\u0438 \u0443 \u0432\u0430\u0441 \u043D\u0435\u0442, \u0442\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430 \u043C\u043E\u0433 \u0443\u0442\u0435\u0447\u044C: \u0441\u043C\u0435\u043D\u0438\u0442\u0435 \u0435\u0433\u043E \u0432 @BotFather (/revoke) \u0438 \u0432\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043D\u043E\u0432\u044B\u0439 \u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438.");
     } else if (runtime.botState === "error") {
       problems.push(`\u041D\u0435\u0442 \u0441\u0432\u044F\u0437\u0438 \u0441 Telegram: ${runtime.botDetail ?? "\u043E\u0448\u0438\u0431\u043A\u0430"}.${this.platform.runtime === "standalone" ? " \u0415\u0441\u043B\u0438 Telegram \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D, \u0443\u043A\u0430\u0436\u0438\u0442\u0435 network.proxy." : ""}`);
     }
@@ -105871,6 +106027,7 @@ var Engine = class {
       await this.botLoop(signal);
     } finally {
       this.runsBot = false;
+      await this.bot.flushPending().catch(() => void 0);
       this.bot.dispose();
       await this.closeAccount();
       await this.login?.flow.cancel();
@@ -105933,7 +106090,7 @@ var Engine = class {
         this.botState = code === 401 || code === 404 ? "bad_token" : code === 409 ? "conflict" : "error";
         this.botDetail = errorMessage(cause);
         if (this.botState !== previous) {
-          const advice = this.botState === "bad_token" ? `Telegram \u043D\u0435 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u0435\u0442 \u0442\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430 (${this.botDetail}). \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 telegram.botToken: \u0435\u0433\u043E \u0432\u044B\u0434\u0430\u0451\u0442 @BotFather.` : this.botState === "conflict" ? "\u042D\u0442\u043E\u0433\u043E \u0431\u043E\u0442\u0430 \u0443\u0436\u0435 \u043E\u043F\u0440\u0430\u0448\u0438\u0432\u0430\u0435\u0442 \u0434\u0440\u0443\u0433\u0430\u044F \u043F\u0440\u043E\u0433\u0440\u0430\u043C\u043C\u0430 (\u0432\u0442\u043E\u0440\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u0441\u0435\u0440\u0432\u0438\u0441\u0430 \u0438\u043B\u0438 \u0441\u0442\u0430\u0440\u044B\u0439 \u0441\u043A\u0440\u0438\u043F\u0442). \u041E\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043E\u0434\u043D\u0443." : `\u041D\u0435\u0442 \u0441\u0432\u044F\u0437\u0438 \u0441 Telegram: ${this.botDetail}.${this.platform.runtime === "standalone" ? " \u0415\u0441\u043B\u0438 Telegram \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D, \u0443\u043A\u0430\u0436\u0438\u0442\u0435 network.proxy." : ""}`;
+          const advice = this.botState === "bad_token" ? `Telegram \u043D\u0435 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u0435\u0442 \u0442\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430 (${this.botDetail}). \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 telegram.botToken: \u0435\u0433\u043E \u0432\u044B\u0434\u0430\u0451\u0442 @BotFather.` : this.botState === "conflict" ? "\u042D\u0442\u043E\u0433\u043E \u0431\u043E\u0442\u0430 \u0443\u0436\u0435 \u043E\u043F\u0440\u0430\u0448\u0438\u0432\u0430\u0435\u0442 \u0434\u0440\u0443\u0433\u0430\u044F \u043F\u0440\u043E\u0433\u0440\u0430\u043C\u043C\u0430 (\u0432\u0442\u043E\u0440\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u0441\u0435\u0440\u0432\u0438\u0441\u0430 \u0438\u043B\u0438 \u0441\u0442\u0430\u0440\u044B\u0439 \u0441\u043A\u0440\u0438\u043F\u0442). \u041E\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043E\u0434\u043D\u0443. \u0415\u0441\u043B\u0438 \u0432\u0442\u043E\u0440\u043E\u0439 \u043A\u043E\u043F\u0438\u0438 \u0443 \u0432\u0430\u0441 \u043D\u0435\u0442, \u0442\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430 \u043C\u043E\u0433 \u0443\u0442\u0435\u0447\u044C: \u0441\u043C\u0435\u043D\u0438\u0442\u0435 \u0435\u0433\u043E \u0432 @BotFather (/revoke) \u0438 \u0432\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043D\u043E\u0432\u044B\u0439 \u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438." : `\u041D\u0435\u0442 \u0441\u0432\u044F\u0437\u0438 \u0441 Telegram: ${this.botDetail}.${this.platform.runtime === "standalone" ? " \u0415\u0441\u043B\u0438 Telegram \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D, \u0443\u043A\u0430\u0436\u0438\u0442\u0435 network.proxy." : ""}`;
           this.log("warn", "bot", `\u0411\u043E\u0442: ${advice}`);
           this.saveRuntime();
           savedAt = Date.now();
