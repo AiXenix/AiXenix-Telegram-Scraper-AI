@@ -15,6 +15,7 @@ import type {
   TgMessageEntity,
   TgUpdate,
 } from "./telegram.ts";
+import { entitiesToPlain, messageMedia, messageText } from "./tgcontent.ts";
 import { escapeHtml, fingerprint, htmlToPlain, truncate } from "./text.ts";
 
 const ENTITY_TAGS: Record<string, string> = {
@@ -58,23 +59,7 @@ export function entitiesToHtml(text: string, entities: TgMessageEntity[]): strin
   return html;
 }
 
-/** Plain text for the model, with hidden link addresses written out after their labels. */
-export function entitiesToPlain(text: string, entities: TgMessageEntity[]): { text: string; links: string[] } {
-  const links: string[] = [];
-  const hidden = entities
-    .filter((entity) => entity.type === "text_link" && entity.url)
-    .sort((left, right) => right.offset - left.offset);
-  let result = text;
-  for (const entity of hidden) {
-    const end = entity.offset + entity.length;
-    result = `${result.slice(0, end)} (${entity.url})${result.slice(end)}`;
-    links.push(entity.url as string);
-  }
-  for (const entity of entities) {
-    if (entity.type === "url") links.push(text.slice(entity.offset, entity.offset + entity.length));
-  }
-  return { text: result, links: links.map((link) => (/^https?:\/\//iu.test(link) ? link : `https://${link}`)) };
-}
+export { entitiesToPlain };
 
 const HELP = [
   "<b>Что я умею</b>",
@@ -170,18 +155,7 @@ function originIdOf(message: TgMessage): number {
 }
 
 function hasText(message: TgMessage): boolean {
-  return (message.text ?? message.caption ?? "").trim().length >= MIN_TEXT;
-}
-
-/** The photo, video, GIF or file a message carries, as the bot can send it again. */
-function mediaOf(message: TgMessage): StoredMedia | null {
-  if (message.photo !== undefined && message.photo.length > 0) {
-    return { kind: "photo", url: null, fileId: (message.photo[message.photo.length - 1] as { file_id: string }).file_id };
-  }
-  if (message.video !== undefined) return { kind: "video", url: null, fileId: message.video.file_id };
-  if (message.animation !== undefined) return { kind: "animation", url: null, fileId: message.animation.file_id };
-  if (message.document !== undefined) return { kind: "document", url: null, fileId: message.document.file_id };
-  return null;
+  return messageText(message).text.trim().length >= MIN_TEXT;
 }
 
 /**
@@ -233,7 +207,8 @@ function describeMaterial(messages: TgMessage[]): string {
           ? `@${origin.chat.username}/${origin.message_id ?? "?"}`
           : `${origin.type}${origin.chat === undefined ? "" : ` ${origin.chat.id}`}`;
     const keys = Object.keys(message).filter((key) => !["message_id", "date", "chat", "from", "forward_origin"].includes(key));
-    return `${where}: текст ${(message.text ?? "").length}, подпись ${(message.caption ?? "").length}${kinds.length > 0 ? `, ${kinds.join("+")}` : ""}${message.media_group_id === undefined ? "" : ", альбом"}; поля: ${keys.join(",")}`;
+    const rich = message.rich_message === undefined ? "" : `, rich: блоков ${message.rich_message.blocks?.length ?? 0}, текст ${messageText(message).text.length}`;
+    return `${where}: текст ${(message.text ?? "").length}, подпись ${(message.caption ?? "").length}${rich}${kinds.length > 0 ? `, ${kinds.join("+")}` : ""}${message.media_group_id === undefined ? "" : ", альбом"}; поля: ${keys.join(",")}`;
   });
   return `${messages.length} сообщ. — ${parts.join(" | ")}`.slice(0, 900);
 }
@@ -688,6 +663,12 @@ export class BotController {
     }
     this.editMode = null;
 
+    // One of the bot's own messages (an original, a proposal) sent back to it is not new material.
+    const origin = message.forward_origin;
+    if (origin?.type === "user" && origin.sender_user !== undefined && origin.sender_user.id === this.engine.botId()) {
+      await reply("Это моё собственное сообщение: этот сюжет уже в работе. Чтобы подготовить пост, перешлите исходный пост из канала.");
+      return;
+    }
     this.bufferMaterial(chatId, message, reply);
   }
 
@@ -737,7 +718,7 @@ export class BotController {
     const group = unit.find((item) => item.media_group_id !== undefined)?.media_group_id;
     const earlier = group === undefined ? undefined : this.recentAlbums.get(group);
     if (earlier !== undefined && !unit.some(hasText)) {
-      const media = unit.map(mediaOf).filter((item): item is StoredMedia => item !== null);
+      const media = unit.flatMap(messageMedia);
       if (this.engine.appendManualMedia(earlier.storyId, media)) return;
     }
     const storyId = await this.acceptMaterial(unit, reply, signal);
@@ -877,10 +858,9 @@ export class BotController {
     signal?: AbortSignal,
   ): Promise<number | null> {
     const ordered = [...messages].sort((left, right) => originIdOf(left) - originIdOf(right));
-    const withText = ordered.find((item) => (item.text ?? item.caption ?? "").trim() !== "") ?? (ordered[0] as TgMessage);
-    const raw = withText.text ?? withText.caption ?? "";
-    let { text, links } = entitiesToPlain(raw, withText.entities ?? withText.caption_entities ?? []);
-    const media: StoredMedia[] = ordered.map(mediaOf).filter((item): item is StoredMedia => item !== null);
+    const withText = ordered.find((item) => messageText(item).text.trim() !== "") ?? (ordered[0] as TgMessage);
+    let { text, links } = messageText(withText);
+    const media: StoredMedia[] = ordered.flatMap(messageMedia).slice(0, 10);
     const firstOrigin = ordered.find((item) => item.forward_origin !== undefined)?.forward_origin;
     const channelName = firstOrigin?.type === "channel" ? firstOrigin.chat?.username : undefined;
     let originalId: number | null = null;

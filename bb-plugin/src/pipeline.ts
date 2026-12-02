@@ -42,6 +42,8 @@ export interface StoredMedia {
   thumb?: string | null;
   /** Telegram file id: from a post the owner forwarded, or taken through the account. No size limit. */
   fileId?: string;
+  /** The web preview could not show the post at all (a rich formatted post): read it through Telegram. */
+  unsupported?: true;
 }
 
 const SENDABLE_KINDS = new Set<StoredMedia["kind"]>(["photo", "video", "animation", "document"]);
@@ -69,7 +71,7 @@ export function usableMedia(post: PostRow): StoredMedia[] {
 
 /** How many of the post's media items cannot be sent (too big for the web preview, or a kind it does not give). */
 export function missingMedia(post: PostRow): number {
-  return parseMedia(post.media_json).filter((item) => !isSendable(item)).length;
+  return parseMedia(post.media_json).filter((item) => !isSendable(item) && item.unsupported !== true).length;
 }
 
 /** The earliest source post whose media can be reused. */
@@ -87,6 +89,9 @@ const AD_MARKERS = /(#реклама|#ad\b|erid[:=\s]|реклама\.\s|на п
 export function prefilter(post: PostRow, config: Config, nowMs: number): string | null {
   if (nowMs - new Date(post.posted_at).getTime() > config.editorial.maxAgeHours * 3_600_000) return "устарел";
   const text = post.text.trim();
+  if (text === "" && parseMedia(post.media_json).some((item) => item.unsupported === true)) {
+    return "пост в новом формате Telegram: веб-версия его не показывает, прочитать можно через аккаунт Telegram (Настройки → Аккаунт Telegram)";
+  }
   if (text === "") return "нет текста";
   const hasMedia = parseMedia(post.media_json).some((item) => item.kind !== "other");
   // A short caption under a picture or a video is still a post; a few bare words are not.
@@ -629,7 +634,7 @@ export async function writeDraft(
     mediaPostId = null;
     notes.push(`Текст длиннее подписи к медиа (${length} из ${CAPTION_LIMIT} знаков), поэтому пост без медиа.`);
   }
-  if (mediaPost === null && sources.some((post) => parseMedia(post.media_json).length > 0)) {
+  if (mediaPost === null && sources.some((post) => parseMedia(post.media_json).some((item) => item.unsupported !== true))) {
     notes.push("В источнике есть медиа, но взять файл не удалось (веб-версия Telegram не отдаёт большие видео и файлы; подключите аккаунт Telegram в настройках).");
   } else if (mediaPost !== null && missingMedia(mediaPost) > 0) {
     notes.push(`Приложено медиа: ${usableMedia(mediaPost).length} из ${usableMedia(mediaPost).length + missingMedia(mediaPost)}; остальное веб-версия Telegram не отдаёт.`);

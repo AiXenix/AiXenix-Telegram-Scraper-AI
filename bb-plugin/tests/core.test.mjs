@@ -414,3 +414,57 @@ test("a picture joins the text posted at the same moment, and forwards from diff
   const person = (id, userId, extra) => ({ message_id: id, date: 1000, chat: { id: 1, type: "private" }, forward_origin: { type: "user", sender_user: { id: userId, is_bot: false, first_name: "U" }, date: 1000 }, ...extra });
   assert.equal(groupMaterial([person(1, 11, { photo: [{ file_id: "a" }] }), person(2, 22, { text: "Текст совсем другого человека, длинный" })]).length, 2);
 });
+
+test("a rich formatted post becomes text with its links and media", async () => {
+  const { richToContent } = await import("../src/rich.ts");
+  const content = richToContent({
+  blocks: [
+    { type: "paragraph", text: [{ type: "bold", text: "Сайты для вдохновения дизайнера" }, ": подборка."] },
+    { type: "photo", photo: [{ file_id: "rich-photo-small" }, { file_id: "rich-photo" }], caption: { text: "Обложка подборки" } },
+    { type: "list", items: [
+      { label: "1.", blocks: [{ type: "paragraph", text: [{ type: "url", text: "https://on.design", url: "https://on.design" }, " — сообщество дизайнеров."] }] },
+      { label: "2.", blocks: [{ type: "paragraph", text: [{ type: "url", text: "Mobbin", url: "https://mobbin.com" }, " — экраны реальных приложений."] }] },
+    ] },
+    { type: "video", video: { file_id: "rich-video" } },
+    { type: "paragraph", text: ["Сохраняйте в закладки ", { type: "custom_emoji", custom_emoji_id: "1", alternative_text: "🔖" }] },
+  ],
+});
+  assert.match(content.text, /^Сайты для вдохновения дизайнера: подборка\./u);
+  assert.match(content.text, /1\. https:\/\/on\.design — сообщество дизайнеров\./u);
+  assert.match(content.text, /2\. Mobbin \(https:\/\/mobbin\.com\) — экраны реальных приложений\./u);
+  assert.match(content.text, /Сохраняйте в закладки 🔖$/u);
+  assert.deepEqual(content.links, ["https://on.design", "https://mobbin.com"]);
+  assert.deepEqual(content.media.map((item) => [item.kind, item.fileId]), [["photo", "rich-photo"], ["video", "rich-video"]]);
+  assert.deepEqual(richToContent({ blocks: [{ type: "some_future_block", text: "Новый блок" }] }).text, "Новый блок");
+});
+
+test("a post the web preview cannot show is marked, and skipped with the reason when it stays unread", async () => {
+  const { parseChannelPage } = await import("../src/tme.ts");
+  const html = `<html><body><div class="tgme_channel_info"></div><div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="x_chan/9"><div class="tgme_widget_message_bubble"><div class="message_media_not_supported_wrap"><div class="message_media_not_supported"><div class="message_media_not_supported_label">Please open Telegram to view this post</div></div></div><a class="tgme_widget_message_date" href="https://t.me/x_chan/9"><time datetime="2026-12-02T20:11:01+00:00"></time></a></div></div></div></body></html>`;
+  const post = parseChannelPage(html, "x_chan").posts[0];
+  assert.equal(post.text, "");
+  assert.deepEqual(post.media, [{ kind: "other", url: null, thumb: null, unsupported: true }]);
+  const { prefilter } = await import("../src/pipeline.ts");
+  const row = { text: "", media_json: JSON.stringify(post.media), posted_at: new Date().toISOString(), fwd_from: null };
+  assert.match(prefilter(row, resolveConfig({}), Date.now()), /новом формате Telegram/u);
+});
+
+test("an ordinary post with the hidden fallback placeholder is not taken for a rich post", async () => {
+  const { parseChannelPage } = await import("../src/tme.ts");
+  const html = `<html><body><div class="tgme_channel_info"></div><div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="x_chan/8"><div class="tgme_widget_message_bubble"><div class="tgme_widget_message_text js-message_text">Обычный пост с текстом и ссылкой на документацию.</div><div class="media_not_supported_cont"><div class="message_media_not_supported_wrap"><div class="message_media_not_supported_label">Please open Telegram to view this post</div></div></div><a class="tgme_widget_message_date" href="https://t.me/x_chan/8"><time datetime="2026-12-02T20:11:01+00:00"></time></a></div></div></div></body></html>`;
+  assert.deepEqual(parseChannelPage(html, "x_chan").posts[0].media, []);
+});
+
+test("rich lists keep nesting on their own lines, and a map gives its place", async () => {
+  const { richToContent } = await import("../src/rich.ts");
+  const content = richToContent({ blocks: [
+    { type: "list", items: [
+      { label: "1.", blocks: [{ type: "paragraph", text: "Первый пункт" }, { type: "list", items: [{ label: "•", blocks: [{ type: "paragraph", text: "вложенный А" }] }, { label: "•", blocks: [{ type: "paragraph", text: "вложенный Б" }] }] }] },
+      { label: "2.", blocks: [{ type: "paragraph", text: "Второй пункт" }] },
+    ] },
+    { type: "map", location: { latitude: 55.75222, longitude: 37.61556 }, zoom: 12, width: 400, height: 300, caption: { text: "Красная площадь" } },
+  ] });
+  assert.equal(content.text.split("\n\n")[0], "1. Первый пункт\n   • вложенный А\n   • вложенный Б\n2. Второй пункт");
+  assert.match(content.text, /Карта: 55\.75222, 37\.61556 \(https:\/\/www\.openstreetmap\.org\/\?mlat=55\.75222&mlon=37\.61556\)\n\nКрасная площадь$/u);
+});
+

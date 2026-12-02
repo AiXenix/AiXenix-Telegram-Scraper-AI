@@ -35,7 +35,7 @@ function channelPage(handle, posts) {
         ${post.photo ? `<a class="tgme_widget_message_photo_wrap" style="background-image:url('${post.photo}')"></a>` : ""}
         ${post.video ? `<a class="tgme_widget_message_video_player"><i class="tgme_widget_message_video_thumb" style="background-image:url('https://cdn.test/thumb.jpg')"></i><video src="${post.video}"></video></a>` : ""}
         ${post.bigVideo ? `<a class="tgme_widget_message_video_player not_supported js-message_video_player"><i class="tgme_widget_message_video_thumb" style="background-image:url('https://cdn.test/thumb.jpg')"></i><div class="message_media_not_supported_label">Media is too big</div></a>` : ""}
-        <div class="tgme_widget_message_text js-message_text">${post.html}</div>
+        ${post.unsupported ? `<div class="message_media_not_supported_wrap"><div class="message_media_not_supported"><div class="message_media_not_supported_label">Please open Telegram to view this post</div></div></div>` : `<div class="tgme_widget_message_text js-message_text">${post.html}</div>`}
         <span class="tgme_widget_message_views">1.2K</span>
         <a class="tgme_widget_message_date" href="https://t.me/${handle}/${post.id}"><time datetime="${iso(post.minutesAgo)}"></time></a>
       </div></div>`,
@@ -113,12 +113,14 @@ const fakeAccount = {
             ? { video: { file_id: `acct-video-${item.id}` } }
             : item.kind === "animation"
               ? { animation: { file_id: `acct-gif-${item.id}` }, document: { file_id: `acct-gif-${item.id}` } }
-              : { document: { file_id: `acct-doc-${item.id}` } };
+              : item.kind === "rich"
+                ? { rich_message: item.rich }
+                : { document: { file_id: `acct-doc-${item.id}` } };
       await ownerMessage({
         message_id: id,
         ...(items.length > 1 ? { media_group_id: `album-${msgId}` } : {}),
         forward_origin: { type: "channel", chat: { id: -100900, type: "channel", username: origin(item).channel }, message_id: origin(item).id, date: origin(item).date },
-        caption: "Подпись оригинала",
+        ...(item.kind === "rich" ? {} : { caption: "Подпись оригинала" }),
         ...media,
       });
     }
@@ -840,3 +842,99 @@ test("the rest of an album that arrives late joins the post quietly", async () =
   assert.equal(replies.length, 1, "no second answer for the late part");
   await engine.decide(id, "reject", { reason: "не по теме" });
 });
+
+test("a hand-forwarded rich formatted post is taken with its text, links and media", async () => {
+  const before = toOwner(await mockState()).length;
+  await ownerMessage({ rich_message: {
+  blocks: [
+    { type: "paragraph", text: [{ type: "bold", text: "Сайты для вдохновения дизайнера" }, ": подборка."] },
+    { type: "photo", photo: [{ file_id: "rich-photo-small" }, { file_id: "rich-photo" }], caption: { text: "Обложка подборки" } },
+    { type: "list", items: [
+      { label: "1.", blocks: [{ type: "paragraph", text: [{ type: "url", text: "https://on.design", url: "https://on.design" }, " — сообщество дизайнеров."] }] },
+      { label: "2.", blocks: [{ type: "paragraph", text: [{ type: "url", text: "Mobbin", url: "https://mobbin.com" }, " — экраны реальных приложений."] }] },
+    ] },
+    { type: "video", video: { file_id: "rich-video" } },
+    { type: "paragraph", text: ["Сохраняйте в закладки ", { type: "custom_emoji", custom_emoji_id: "1", alternative_text: "🔖" }] },
+  ],
+}, forward_origin: { type: "channel", chat: { id: -100705, type: "channel", username: "vibe_example" }, message_id: 4524, date: Math.floor(now / 1000) - 120 } });
+  const accepted = await until(async () => toOwner(await mockState()).slice(before).find((m) => /Принял, готовлю пост №\d+/u.test(m.visible)), "rich post accepted", 10_000);
+  const id = Number(/№(\d+)/u.exec(accepted.visible)[1]);
+  const post = store.postsOfStory(id)[0];
+  assert.match(post.text, /Mobbin \(https:\/\/mobbin\.com\)/u);
+  assert.deepEqual(JSON.parse(post.links_json), ["https://on.design", "https://mobbin.com"]);
+  assert.deepEqual(JSON.parse(post.media_json).map((item) => item.fileId), ["rich-photo", "rich-video"]);
+  await engine.decide(id, "reject", { reason: "не по теме" });
+});
+
+test("a rich formatted post in a source channel is read through the account before the filter", async () => {
+  config = { ...config, account: { apiId: 12345, apiHash: "0".repeat(32), session: "fake-session-rich", media: true } };
+  channels.alpha.push({ id: 170, minutesAgo: 1, unsupported: true, html: "" });
+  fakeAccount.plan.set("alpha:170", [{ id: 170, kind: "rich", rich: {
+  blocks: [
+    { type: "paragraph", text: [{ type: "bold", text: "Пекарня Ромашка испекла рекордный багет" }, " длиной сорок метров."] },
+    { type: "photo", photo: [{ file_id: "rich2-photo-small" }, { file_id: "rich2-photo" }], caption: { text: "Обложка подборки" } },
+    { type: "list", items: [
+      { label: "1.", blocks: [{ type: "paragraph", text: [{ type: "url", text: "https://bakery.example/record", url: "https://bakery.example/record" }, " — фото рекорда."] }] },
+      { label: "2.", blocks: [{ type: "paragraph", text: [{ type: "url", text: "Меню пекарни", url: "https://bakery.example/menu" }, " — список хлеба."] }] },
+    ] },
+    { type: "video", video: { file_id: "rich2-video" } },
+    { type: "paragraph", text: ["Дегустация бесплатная ", { type: "custom_emoji", custom_emoji_id: "1", alternative_text: "🔖" }] },
+  ],
+} }]);
+  await engine.collectOnce(controller.signal);
+  await drain();
+  const post = store.db.prepare("SELECT * FROM posts WHERE source_handle = 'alpha' AND msg_id = 170").get();
+  assert.match(post.text, /Пекарня Ромашка испекла рекордный багет/u, "the text came from Telegram");
+  assert.deepEqual(JSON.parse(post.media_json).map((item) => item.fileId), ["rich2-photo", "rich2-video"]);
+  assert.notEqual(post.state, "skipped");
+  const story = store.getStory(post.story_id);
+  assert.equal(story.status, "proposed", JSON.stringify({ reason: story.reason, duplicate_of: story.duplicate_of }));
+  config = { ...config, account: { apiId: null, apiHash: "", session: "", media: true } };
+});
+
+test("the bot's own message sent back to it is not taken as new material", async () => {
+  const before = toOwner(await mockState()).length;
+  const stories = store.db.prepare("SELECT COUNT(*) AS n FROM stories").get().n;
+  await ownerMessage({ text: "🆕 №814 · @vibe_example\nОпубликована подборка ресурсов для дизайна с помощью ИИ и длинный текст", forward_origin: { type: "user", sender_user: { id: 4242, is_bot: true, first_name: "Newsdesk Test" }, date: Math.floor(now / 1000) - 30 } });
+  await until(async () => toOwner(await mockState()).slice(before).find((m) => /моё собственное сообщение/u.test(m.visible)), "explained");
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM stories").get().n, stories, "no story was made");
+});
+
+test("a rich post waits through a passing account failure while ordinary posts go on", async () => {
+  const { AccountError } = await import("../src/account.ts");
+  config = { ...config, account: { apiId: 12345, apiHash: "0".repeat(32), session: "fake-session-wait", media: true } };
+  channels.alpha.push({ id: 180, minutesAgo: 2, unsupported: true, html: "" });
+  channels.alpha.push({ id: 181, minutesAgo: 1, html: "Зоопарк Тета показал детёнышей снежного барса, родившихся этой весной в вольере." });
+  fakeAccount.plan.set("alpha:180", [{ id: 180, kind: "rich", rich: { blocks: [{ type: "paragraph", text: "Фабрика Йота запустила линию по переработке старых батареек в новые аккумуляторы." }] } }]);
+  fakeAccount.failWith = new AccountError("failed", "Telegram не ответил за 60 с (пересылка поста)");
+  await engine.collectOnce(controller.signal);
+  await drain();
+  let rich = store.db.prepare("SELECT * FROM posts WHERE source_handle = 'alpha' AND msg_id = 180").get();
+  const plain = store.db.prepare("SELECT * FROM posts WHERE source_handle = 'alpha' AND msg_id = 181").get();
+  assert.equal(rich.state, "new", "the rich post waits for another try");
+  assert.notEqual(plain.state, "new", "the ordinary post was filtered meanwhile");
+  assert.equal(engine.telegramAttempts.get(rich.id), 1, "one try, then a pause before the next");
+  fakeAccount.failWith = null;
+  engine.telegramRetryAt.clear(); // the minute's pause, skipped in the test
+  await drain();
+  rich = store.db.prepare("SELECT * FROM posts WHERE source_handle = 'alpha' AND msg_id = 180").get();
+  assert.match(rich.text, /Фабрика Йота/u);
+  assert.deepEqual(JSON.parse(rich.media_json), [], "the placeholder is gone once the text is read");
+  config = { ...config, account: { apiId: null, apiHash: "", session: "", media: true } };
+});
+
+test("hand-forwarding a rich post the collector stored empty gives the story its text", async () => {
+  channels.alpha.push({ id: 190, minutesAgo: 1, unsupported: true, html: "" });
+  await engine.collectOnce(controller.signal);
+  await drain(); // no account: skipped with the reason
+  const stored = store.db.prepare("SELECT * FROM posts WHERE source_handle = 'alpha' AND msg_id = 190").get();
+  assert.equal(stored.state, "skipped");
+  assert.match(stored.skip_reason, /новом формате Telegram/u);
+  const before = toOwner(await mockState()).length;
+  await ownerMessage({ rich_message: { blocks: [{ type: "paragraph", text: "Театр Каппа покажет спектакль с голографическими декорациями уже этой зимой." }] }, forward_origin: { type: "channel", chat: { id: -100501, type: "channel", username: "alpha" }, message_id: 190, date: Math.floor(now / 1000) - 60 } });
+  const accepted = await until(async () => toOwner(await mockState()).slice(before).find((m) => /Принял, готовлю пост №\d+/u.test(m.visible)), "accepted", 10_000);
+  const id = Number(/№(\d+)/u.exec(accepted.visible)[1]);
+  assert.match(store.postsOfStory(id)[0].text, /голографическими декорациями/u);
+  await engine.decide(id, "reject", { reason: "не по теме" });
+});
+

@@ -1,6 +1,7 @@
 // A small Telegram Bot API client: JSON calls, multipart uploads, and typed
 // errors. It has no dependency on the global fetch or FormData, so the same
 // code works behind a proxy-aware HTTP client in the standalone script.
+import type { RichMessage } from "./rich.ts";
 import { randomBytes } from "node:crypto";
 
 export class TelegramError extends Error {
@@ -77,6 +78,8 @@ export interface TgMessage {
   animation?: { file_id: string };
   document?: { file_id: string; mime_type?: string };
   media_group_id?: string;
+  /** A rich formatted post (blocks instead of text and entities); see src/rich.ts. */
+  rich_message?: RichMessage;
   forward_origin?: {
     type: "channel" | "user" | "hidden_user" | "chat";
     chat?: TgChat;

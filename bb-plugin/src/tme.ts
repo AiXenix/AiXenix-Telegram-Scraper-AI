@@ -9,6 +9,12 @@ export interface TmeMedia {
   /** Direct file URL. Missing for videos Telegram does not serve on the web. */
   url: string | null;
   thumb: string | null;
+  /**
+   * The whole post is something the web preview cannot show ("Please open
+   * Telegram to view this post"), such as a rich formatted post: its text and
+   * media can be read only through Telegram itself.
+   */
+  unsupported?: true;
 }
 
 export interface TmePost {
@@ -156,6 +162,14 @@ export function parseChannelPage(html: string, channel: string): TmeChannelPage 
       ).length > 0
     ) {
       media.push({ kind: "other", url: null, thumb: null });
+    }
+    // A placeholder that stands for the whole post. Ordinary posts also carry a hidden one
+    // (inside .media_not_supported_cont), and a large video has its own inside the player.
+    const placeholder = message
+      .find(".message_media_not_supported_wrap")
+      .filter((__, item) => $(item).closest(".tgme_widget_message_video_player, .media_not_supported_cont").length === 0);
+    if (placeholder.length > 0 && text.trim() === "" && media.length === 0) {
+      media.push({ kind: "other", url: null, thumb: null, unsupported: true });
     }
 
     const forwarded = message.find(".tgme_widget_message_forwarded_from_name").first();

@@ -459,6 +459,18 @@ export class Store {
       )
       .all() as StoryRow[];
   }
+  /** New posts the web preview could not show at all, not yet read through the account. */
+  postsNeedingTelegram(limit: number): PostRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM posts WHERE state = 'new' AND text = '' AND media_checked_at IS NULL AND media_json LIKE '%"unsupported":true%' ORDER BY id ASC LIMIT ?`,
+      )
+      .all(limit) as PostRow[];
+  }
+  /** Fills in a post's text read through Telegram (it was empty on the web preview). */
+  setPostText(postId: number, text: string, linksJson: string, fingerprintValue: string): void {
+    this.db.prepare(`UPDATE posts SET text = ?, links_json = ?, fingerprint = ? WHERE id = ?`).run(text, linksJson, fingerprintValue, postId);
+  }
   /** Replaces a post's media with what the Telegram account delivered, or only marks that it was tried. */
   setPostMedia(postId: number, mediaJson: string | null): void {
     if (mediaJson === null) {

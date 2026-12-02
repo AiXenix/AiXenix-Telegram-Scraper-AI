@@ -11,6 +11,7 @@ import { nowIso } from "./db.ts";
 import {
   MANUAL_REASON,
   MESSAGE_LIMIT,
+  TRIAGE_BATCH,
   isSendable,
   parseMedia,
   pickMediaPost,
@@ -26,12 +27,14 @@ import { TelegramApi, TelegramError, type TgMessage, type TgUser } from "./teleg
 import {
   contentTokens,
   escapeHtml,
+  fingerprint,
   firstSentence,
   linkKeys,
   sanitizeTelegramHtml,
   truncate,
   visibleLength,
 } from "./text.ts";
+import { messageMedia, messageText } from "./tgcontent.ts";
 import { TmeError, channelTarget, parseChannelHandle } from "./tme.ts";
 
 export interface EngineDeps {
@@ -77,16 +80,7 @@ function defaultAccount(config: Config): TelegramAccountLike | null {
   return new TelegramAccount({ apiId: account.apiId, apiHash: account.apiHash }, account.session, config.network.proxy);
 }
 
-/** The media item a forwarded message carries, as the bot can send it again. */
-function mediaOfMessage(message: TgMessage): StoredMedia | null {
-  if (message.photo !== undefined && message.photo.length > 0) {
-    return { kind: "photo", url: null, fileId: (message.photo[message.photo.length - 1] as { file_id: string }).file_id };
-  }
-  if (message.video !== undefined) return { kind: "video", url: null, fileId: message.video.file_id };
-  if (message.animation !== undefined) return { kind: "animation", url: null, fileId: message.animation.file_id };
-  if (message.document !== undefined) return { kind: "document", url: null, fileId: message.document.file_id };
-  return null;
-}
+
 
 export interface SourceView {
   handle: string;
@@ -246,6 +240,10 @@ export class Engine {
   private accountProblem: string | null = null;
   private accountBlocked = false;
   private readonly captures = new Map<string, MediaCapture>();
+  /** Failed tries to read a post that only Telegram can show; after three it is left to the filter. */
+  private readonly telegramAttempts = new Map<number, number>();
+  /** When such a post may be tried again: a minute after the first failure, five after the second. */
+  private readonly telegramRetryAt = new Map<number, number>();
   /** Forwards whose wait has ended; if they still arrive, they are not hand-sent material. Key -> until when. */
   private readonly lateForwards = new Map<string, number>();
   private login: { flow: AccountLogin; apiId: number; apiHash: string; step: LoginStep } | null = null;
@@ -650,31 +648,41 @@ export class Engine {
           await this.draft(rewrite.storyId, signal, { instruction: rewrite.instruction, rewrite: true });
           this.rewriteQueue.shift();
           worked = true;
-        } else if (this.store.countNewPosts() > 0) {
-          const outcome = await triageBatch(ctx);
-          for (const postId of outcome.unresolved) {
-            const attempts = (this.triageAttempts.get(postId) ?? 0) + 1;
-            this.triageAttempts.set(postId, attempts);
-            if (attempts >= 3) {
-              this.store.settlePost(postId, { state: "skipped", skipReason: "модель не дала оценку" });
-              this.triageAttempts.delete(postId);
-            }
-          }
-          worked = outcome.processed > 0;
-          if (outcome.processed > 0) {
-            this.log(
-              "info",
-              "triage",
-              `Разобрано постов: ${outcome.processed}. В очередь: ${outcome.candidates}, повторов: ${outcome.duplicates}, отсеяно: ${outcome.filtered + outcome.skipped}`,
-            );
-            this.platform.changed();
-          }
         } else {
-          // No quota: every story that passed the filter gets its draft at once; the owner decides.
-          const next = this.store.nextCandidates(1)[0];
-          if (next !== undefined) {
-            await this.draft(next.id, signal);
-            worked = true;
+          // Posts that only Telegram can show are read through the account first; the unread ones
+          // wait (a while) instead of being filtered out unread. Everything else goes on as usual.
+          const telegram = await this.readPostsThroughTelegram(config, signal);
+          const ready = this.store
+            .newPosts(500)
+            .filter((post) => !telegram.held.has(post.id))
+            .slice(0, TRIAGE_BATCH * 3);
+          worked = telegram.read > 0;
+          if (ready.length > 0) {
+            const outcome = await triageBatch(ctx, ready.map((post) => post.id));
+            for (const postId of outcome.unresolved) {
+              const attempts = (this.triageAttempts.get(postId) ?? 0) + 1;
+              this.triageAttempts.set(postId, attempts);
+              if (attempts >= 3) {
+                this.store.settlePost(postId, { state: "skipped", skipReason: "модель не дала оценку" });
+                this.triageAttempts.delete(postId);
+              }
+            }
+            worked = worked || outcome.processed > 0;
+            if (outcome.processed > 0) {
+              this.log(
+                "info",
+                "triage",
+                `Разобрано постов: ${outcome.processed}. В очередь: ${outcome.candidates}, повторов: ${outcome.duplicates}, отсеяно: ${outcome.filtered + outcome.skipped}`,
+              );
+              this.platform.changed();
+            }
+          } else {
+            // No quota: every story that passed the filter gets its draft at once; the owner decides.
+            const next = this.store.nextCandidates(1)[0];
+            if (next !== undefined) {
+              await this.draft(next.id, signal);
+              worked = true;
+            }
           }
         }
         if (this.pipelineLastError !== null) {
@@ -1028,7 +1036,15 @@ export class Engine {
     fingerprint: string;
   }): { kind: "queued"; storyId: number; similar: StoryRow | null } | { kind: "known"; story: StoryRow } {
     // The same message collected earlier, or the same text from anywhere.
-    const sameMessage = this.store.getPostByRef(input.sourceHandle, input.msgId);
+    let sameMessage = this.store.getPostByRef(input.sourceHandle, input.msgId);
+    if (sameMessage !== undefined && sameMessage.story_id === null && sameMessage.text.trim().length < input.text.trim().length) {
+      // The collector stored it without its text (a post only Telegram shows): the forward has it.
+      this.store.setPostText(sameMessage.id, input.text, JSON.stringify(input.links), input.fingerprint);
+      if (input.media.length > 0 || parseMedia(sameMessage.media_json).some((item) => item.unsupported === true)) {
+        this.store.setPostMedia(sameMessage.id, JSON.stringify(input.media));
+      }
+      sameMessage = this.store.getPostByRef(input.sourceHandle, input.msgId);
+    }
     const twin = sameMessage?.story_id != null ? sameMessage : this.store.findPostByFingerprint(input.fingerprint, -1);
     let knownStory = twin?.story_id == null ? undefined : this.store.getStory(twin.story_id);
     // A dropped repeat stands for the story it repeats.
@@ -1501,6 +1517,11 @@ export class Engine {
     return this.account;
   }
 
+  /** The bot's own user id, once it has started. */
+  botId(): number | null {
+    return this.botUser?.id ?? null;
+  }
+
   /**
    * Called by the bot for every message it gets. A message the account just
    * forwarded is taken as media for the post it came from and handled no
@@ -1534,7 +1555,7 @@ export class Engine {
     const posts = this.store.postsOfStory(story.id).slice(0, 4);
     const wanted = posts.filter((post) => {
       if (post.media_checked_at !== null || post.source_handle === "manual") return false;
-      const media = parseMedia(post.media_json);
+      const media = parseMedia(post.media_json).filter((item) => item.unsupported !== true);
       return media.length > 0 && media.some((item) => item.fileId === undefined);
     });
     if (wanted.length === 0) return;
@@ -1547,8 +1568,53 @@ export class Engine {
     }
   }
 
+  /**
+   * Before the filter: posts the web preview could not show at all (Telegram's
+   * rich formatted posts) are read through the account, the same way as media,
+   * so the filter and the writer get their text. Without an account they are
+   * skipped with a reason that says so.
+   */
+  /**
+   * Reads up to ten of them now. Returns how many were tried and which still
+   * wait: while the account can be used, a post waits up to half an hour and
+   * three tries; without an account (or once it is blocked) nothing waits and
+   * the filter skips such posts with a reason that names the account.
+   */
+  private async readPostsThroughTelegram(config: Config, signal: AbortSignal): Promise<{ held: Set<number>; read: number }> {
+    const none = { held: new Set<number>(), read: 0 };
+    if (this.store.postsNeedingTelegram(1).length === 0) return none;
+    const account = await this.accountFor(config);
+    if (account === null) return none;
+    let read = 0;
+    const username = this.botUser?.username;
+    if (this.runsBot && username !== undefined && this.botState === "ok") {
+      const due = this.store.postsNeedingTelegram(500).filter((post) => (this.telegramRetryAt.get(post.id) ?? 0) <= Date.now());
+      for (const post of due.slice(0, 10)) {
+        if (signal.aborted) break;
+        await this.takePostMedia(account, post, username, signal);
+        read += 1;
+        if (this.accountBlocked || this.account === null) break;
+      }
+    }
+    if (this.accountBlocked) return { held: new Set(), read };
+    const held = new Set<number>();
+    for (const post of this.store.postsNeedingTelegram(500)) {
+      const waited = Date.now() - new Date(post.created_at).getTime();
+      if (waited < 30 * 60_000 && (this.telegramAttempts.get(post.id) ?? 0) < 3) held.add(post.id);
+    }
+    return { held, read };
+  }
+
   private async takePostMedia(account: TelegramAccountLike, post: PostRow, botUsername: string, signal: AbortSignal): Promise<void> {
     const handle = post.source_handle.toLowerCase();
+    // A post the web preview could not show at all has nothing to fall back on: a passing failure is tried again.
+    const needsText = post.text.trim() === "" && parseMedia(post.media_json).some((item) => item.unsupported === true);
+    const giveUpOrRetry = () => {
+      const attempts = (this.telegramAttempts.get(post.id) ?? 0) + 1;
+      this.telegramAttempts.set(post.id, attempts);
+      this.telegramRetryAt.set(post.id, Date.now() + (attempts === 1 ? 60_000 : 300_000));
+      if (!needsText || attempts >= 3) this.store.setPostMedia(post.id, null);
+    };
     let capture: MediaCapture | null = null;
     let arrived: Promise<void> = Promise.resolve();
     const keys: string[] = [];
@@ -1579,15 +1645,26 @@ export class Engine {
       // Stopping is not an answer: the post is tried again next time.
       if (signal.aborted) return;
       const got = (capture as MediaCapture | null)?.got ?? new Map<number, TgMessage>();
-      const media = [...got.entries()]
-        .sort(([left], [right]) => left - right)
-        .map(([, message]) => mediaOfMessage(message))
-        .filter((item): item is StoredMedia => item !== null);
-      if (media.length > 0 && (outcome === "ok" || media.length >= parseMedia(post.media_json).length)) {
+      const messages = [...got.entries()].sort(([left], [right]) => left - right).map(([, message]) => message);
+      const media = messages.flatMap(messageMedia).slice(0, 10);
+      // A post the web preview could not show: its text comes from Telegram too.
+      const content = post.text.trim() === "" ? messages.map(messageText).find((item) => item.text.trim() !== "") : undefined;
+      if (content !== undefined) {
+        this.store.setPostText(post.id, content.text, JSON.stringify(content.links), fingerprint(content.text));
+        // Its media is whatever Telegram gave, even nothing: the placeholder goes.
         this.store.setPostMedia(post.id, JSON.stringify(media));
+        this.telegramAttempts.delete(post.id);
+      } else if (needsText) {
+        giveUpOrRetry();
+        if (outcome === "timeout") this.log("warn", "account", `Пост ${post.url} в новом формате не пришёл боту вовремя; попробую ещё раз.`);
       } else {
-        this.store.setPostMedia(post.id, null);
-        if (outcome === "timeout") this.log("warn", "account", `Медиа поста ${post.url} не пришли боту вовремя; беру из веб-версии.`);
+        const webMedia = parseMedia(post.media_json).filter((item) => item.unsupported !== true).length;
+        if (media.length > 0 && (outcome === "ok" || media.length >= webMedia)) {
+          this.store.setPostMedia(post.id, JSON.stringify(media));
+        } else {
+          this.store.setPostMedia(post.id, null);
+          if (outcome === "timeout") this.log("warn", "account", `Медиа поста ${post.url} не пришли боту вовремя; беру из веб-версии.`);
+        }
       }
       if (this.accountProblem !== null) {
         this.accountProblem = null;
@@ -1609,13 +1686,14 @@ export class Engine {
         // No answer from Telegram: this draft goes on with the web preview's media; the next post gets a fresh connection.
         this.accountProblem = error.message;
         this.saveRuntime();
-        this.log("warn", "account", `Аккаунт Telegram: ${error.message}. Медиа поста ${post.url} пока из веб-версии.`);
-        this.store.setPostMedia(post.id, null);
+        this.log("warn", "account", `Аккаунт Telegram: ${error.message}. ${needsText ? `Пост ${post.url} попробую прочитать ещё раз.` : `Медиа поста ${post.url} пока из веб-версии.`}`);
+        giveUpOrRetry();
         await this.closeAccount(false);
         return;
       }
-      // A protected channel, a deleted post, a flood wait: this post keeps the web preview's media.
-      this.store.setPostMedia(post.id, null);
+      // A flood wait passes; a protected channel or a deleted post does not. Either way an ordinary post keeps the web media.
+      if (error.code === "flood") giveUpOrRetry();
+      else this.store.setPostMedia(post.id, null);
       this.log("warn", "account", `Медиа поста ${post.url} через аккаунт не взять: ${error.message}. Беру из веб-версии.`);
     } finally {
       // Whatever still comes for these messages a little later is not the owner's material: swallow it for three minutes.

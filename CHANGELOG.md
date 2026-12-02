@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-02
+
+### Added
+
+- Telegram's rich formatted posts (blocks: headings, lists, quotes, tables, photos, videos, collages). The Bot API gives them as `rich_message` with no text or caption; the web preview shows only "Please open Telegram to view this post". Hand-forwarded rich posts are now read with their text, links and media; in source channels they are read through the Telegram account before the filter, so they are no longer skipped as "no text". While the account can be used, such a post waits for it (up to half an hour, three tries spaced out) and ordinary posts go on meanwhile; without an account it is skipped with a reason that says so. Hand-forwarding one that was stored empty fills in its text. Nested lists and map blocks are kept readable.
+
+### Fixed
+
+- The bot's own message (an original or a proposal) forwarded back to it is no longer taken as new material.
+
 ## [1.2.1] - 2026-12-02
 
 ### Fixed
@@ -65,7 +75,8 @@ First public release. The repository was briefly published as `AiXenix-Telegram-
 - Clean start (reset) from the admin page, `bb newsdesk reset --yes` and `newsdesk reset --yes`.
 - Tests: unit tests, an end-to-end scenario with a strict fake Telegram, and a live scenario script.
 
-[Unreleased]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.2.2...HEAD
+[1.2.2]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.0.0...v1.1.0

@@ -384,6 +384,7 @@ Found a vulnerability? See [SECURITY.md](SECURITY.md).
 
 - Only public channels with the web preview turned on can be read.
 - Without a Telegram account, videos and files that the web preview does not serve are not attached; the proposal says so. With an account, everything is attached except posts of channels that forbid forwarding.
+- Telegram's rich formatted posts (lists, tables, collages) are not shown in the web preview at all. In source channels they are read through the Telegram account; without one they are skipped with that reason. Forwarded by hand, they are read either way.
 - The service relies on the markup of `t.me/s/`. If Telegram changes it, the parser needs an update (it is covered by tests with a saved page).
 - The admin page, the bot and the console output of the script are in Russian. The built-in prompts are in Russian too, so story titles in the queue and history are Russian. The channel profile and the style guide can be in any language, and drafts follow the style guide.
 - Your own channel is read through its web preview as well. If it is private, publishing still works, but posts you publish by hand are not in the memory of repeats.

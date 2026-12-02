@@ -1,4 +1,4 @@
-// AiXenix Telegram Scraper AI 1.2.1, standalone build. Generated from bb-plugin/; do not edit by hand.
+// AiXenix Telegram Scraper AI 1.2.2, standalone build. Generated from bb-plugin/; do not edit by hand.
 import { createRequire as __createRequire } from "node:module";
 const require = __createRequire(import.meta.url);
 var __create = Object.create;
@@ -59318,7 +59318,7 @@ var require_uploads = __commonJS({
       const { file: file2, onProgress } = fileParams;
       let { workers } = fileParams;
       const { name, size } = file2;
-      const fileId = (0, Helpers_1.readBigIntFromBuffer)((0, Helpers_1.generateRandomBytes)(8), true, true);
+      const fileId2 = (0, Helpers_1.readBigIntFromBuffer)((0, Helpers_1.generateRandomBytes)(8), true, true);
       const isLarge = size > LARGE_FILE_THRESHOLD;
       const partSize = (0, Utils_1.getAppropriatedPartSize)((0, big_integer_1.default)(size)) * KB_TO_BYTES;
       const partCount = Math.floor((size + partSize - 1) / partSize);
@@ -59355,12 +59355,12 @@ var require_uploads = __commonJS({
               try {
                 sender = await client.getSender(client.session.dcId);
                 await sender.send(isLarge ? new tl_1.Api.upload.SaveBigFilePart({
-                  fileId,
+                  fileId: fileId2,
                   filePart: jMemo,
                   fileTotalParts: partCount,
                   bytes: bytesMemo
                 }) : new tl_1.Api.upload.SaveFilePart({
-                  fileId,
+                  fileId: fileId2,
                   filePart: jMemo,
                   bytes: bytesMemo
                 }));
@@ -59388,11 +59388,11 @@ var require_uploads = __commonJS({
         await Promise.all(sendingParts);
       }
       return isLarge ? new tl_1.Api.InputFileBig({
-        id: fileId,
+        id: fileId2,
         parts: partCount,
         name
       }) : new tl_1.Api.InputFile({
-        id: fileId,
+        id: fileId2,
         parts: partCount,
         name,
         md5Checksum: ""
@@ -88411,6 +88411,16 @@ var Store = class {
          ORDER BY id ASC LIMIT 20`
     ).all();
   }
+  /** New posts the web preview could not show at all, not yet read through the account. */
+  postsNeedingTelegram(limit) {
+    return this.db.prepare(
+      `SELECT * FROM posts WHERE state = 'new' AND text = '' AND media_checked_at IS NULL AND media_json LIKE '%"unsupported":true%' ORDER BY id ASC LIMIT ?`
+    ).all(limit);
+  }
+  /** Fills in a post's text read through Telegram (it was empty on the web preview). */
+  setPostText(postId, text3, linksJson, fingerprintValue) {
+    this.db.prepare(`UPDATE posts SET text = ?, links_json = ?, fingerprint = ? WHERE id = ?`).run(text3, linksJson, fingerprintValue, postId);
+  }
   /** Replaces a post's media with what the Telegram account delivered, or only marks that it was tried. */
   setPostMedia(postId, mediaJson) {
     if (mediaJson === null) {
@@ -88900,7 +88910,7 @@ function usableMedia(post) {
   return parseMedia(post.media_json).filter(isSendable).slice(0, 10);
 }
 function missingMedia(post) {
-  return parseMedia(post.media_json).filter((item) => !isSendable(item)).length;
+  return parseMedia(post.media_json).filter((item) => !isSendable(item) && item.unsupported !== true).length;
 }
 function pickMediaPost(posts) {
   return posts.find((post) => usableMedia(post).length > 0) ?? null;
@@ -88909,6 +88919,9 @@ var AD_MARKERS = /(#реклама|#ad\b|erid[:=\s]|реклама\.\s|на пр
 function prefilter(post, config2, nowMs) {
   if (nowMs - new Date(post.posted_at).getTime() > config2.editorial.maxAgeHours * 36e5) return "\u0443\u0441\u0442\u0430\u0440\u0435\u043B";
   const text3 = post.text.trim();
+  if (text3 === "" && parseMedia(post.media_json).some((item) => item.unsupported === true)) {
+    return "\u043F\u043E\u0441\u0442 \u0432 \u043D\u043E\u0432\u043E\u043C \u0444\u043E\u0440\u043C\u0430\u0442\u0435 Telegram: \u0432\u0435\u0431-\u0432\u0435\u0440\u0441\u0438\u044F \u0435\u0433\u043E \u043D\u0435 \u043F\u043E\u043A\u0430\u0437\u044B\u0432\u0430\u0435\u0442, \u043F\u0440\u043E\u0447\u0438\u0442\u0430\u0442\u044C \u043C\u043E\u0436\u043D\u043E \u0447\u0435\u0440\u0435\u0437 \u0430\u043A\u043A\u0430\u0443\u043D\u0442 Telegram (\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u2192 \u0410\u043A\u043A\u0430\u0443\u043D\u0442 Telegram)";
+  }
   if (text3 === "") return "\u043D\u0435\u0442 \u0442\u0435\u043A\u0441\u0442\u0430";
   const hasMedia = parseMedia(post.media_json).some((item) => item.kind !== "other");
   if (text3.length < config2.editorial.minTextLength && !hasMedia) return "\u0441\u043B\u0438\u0448\u043A\u043E\u043C \u043C\u0430\u043B\u043E \u0442\u0435\u043A\u0441\u0442\u0430";
@@ -89312,7 +89325,7 @@ async function writeDraft(ctx, story, options = {}) {
     mediaPostId = null;
     notes.push(`\u0422\u0435\u043A\u0441\u0442 \u0434\u043B\u0438\u043D\u043D\u0435\u0435 \u043F\u043E\u0434\u043F\u0438\u0441\u0438 \u043A \u043C\u0435\u0434\u0438\u0430 (${length} \u0438\u0437 ${CAPTION_LIMIT} \u0437\u043D\u0430\u043A\u043E\u0432), \u043F\u043E\u044D\u0442\u043E\u043C\u0443 \u043F\u043E\u0441\u0442 \u0431\u0435\u0437 \u043C\u0435\u0434\u0438\u0430.`);
   }
-  if (mediaPost === null && sources.some((post) => parseMedia(post.media_json).length > 0)) {
+  if (mediaPost === null && sources.some((post) => parseMedia(post.media_json).some((item) => item.unsupported !== true))) {
     notes.push("\u0412 \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A\u0435 \u0435\u0441\u0442\u044C \u043C\u0435\u0434\u0438\u0430, \u043D\u043E \u0432\u0437\u044F\u0442\u044C \u0444\u0430\u0439\u043B \u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C (\u0432\u0435\u0431-\u0432\u0435\u0440\u0441\u0438\u044F Telegram \u043D\u0435 \u043E\u0442\u0434\u0430\u0451\u0442 \u0431\u043E\u043B\u044C\u0448\u0438\u0435 \u0432\u0438\u0434\u0435\u043E \u0438 \u0444\u0430\u0439\u043B\u044B; \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \u0430\u043A\u043A\u0430\u0443\u043D\u0442 Telegram \u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430\u0445).");
   } else if (mediaPost !== null && missingMedia(mediaPost) > 0) {
     notes.push(`\u041F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u043E \u043C\u0435\u0434\u0438\u0430: ${usableMedia(mediaPost).length} \u0438\u0437 ${usableMedia(mediaPost).length + missingMedia(mediaPost)}; \u043E\u0441\u0442\u0430\u043B\u044C\u043D\u043E\u0435 \u0432\u0435\u0431-\u0432\u0435\u0440\u0441\u0438\u044F Telegram \u043D\u0435 \u043E\u0442\u0434\u0430\u0451\u0442.`);
@@ -89407,10 +89420,10 @@ async function sendPost(api, httpFetch, chatId, html3, media, signal, options = 
       };
       const method = SINGLE_METHOD[kind];
       const message = files.length === 0 ? await api.call(method, params2, { signal }) : await api.upload(method, params2, files, { signal });
-      const fileId = fileIdOf(message);
+      const fileId2 = fileIdOf(message);
       return {
         messageIds: [message.message_id],
-        media: fileId === null ? [] : [{ kind: item.kind, url: null, fileId }]
+        media: fileId2 === null ? [] : [{ kind: item.kind, url: null, fileId: fileId2 }]
       };
     }
     const captionAt = items[0]?.kind === "document" ? items.length - 1 : 0;
@@ -89423,9 +89436,9 @@ async function sendPost(api, httpFetch, chatId, html3, media, signal, options = 
     const messages = files.length === 0 ? await api.call("sendMediaGroup", params, { signal }) : await api.upload("sendMediaGroup", params, files, { signal });
     const sentMedia = [];
     messages.forEach((message, index2) => {
-      const fileId = fileIdOf(message);
+      const fileId2 = fileIdOf(message);
       const kind = items[index2].kind;
-      if (fileId !== null) sentMedia.push({ kind, url: null, fileId });
+      if (fileId2 !== null) sentMedia.push({ kind, url: null, fileId: fileId2 });
     });
     return {
       messageIds: messages.map((message) => message.message_id),
@@ -89437,6 +89450,195 @@ async function sendPost(api, httpFetch, chatId, html3, media, signal, options = 
     }
     throw cause;
   }
+}
+
+// src/rich.ts
+function isNode(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function largestPhoto(sizes) {
+  if (!Array.isArray(sizes) || sizes.length === 0) return null;
+  const last2 = sizes[sizes.length - 1];
+  return isNode(last2) && typeof last2.file_id === "string" ? last2.file_id : null;
+}
+function fileId(value) {
+  return isNode(value) && typeof value.file_id === "string" ? value.file_id : null;
+}
+var Collector = class {
+  links = [];
+  media = [];
+  /** A RichText: a string, an array of RichText, or a typed node with nested text. */
+  text(value) {
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) return value.map((part) => this.text(part)).join("");
+    if (!isNode(value)) return "";
+    switch (value.type) {
+      case "url": {
+        const label = this.text(value.text);
+        const url2 = typeof value.url === "string" ? value.url : "";
+        if (url2 === "" || !/^https?:\/\//iu.test(url2)) return label;
+        this.links.push(url2);
+        const bare = (item) => item.replace(/^https?:\/\//iu, "").replace(/\/$/u, "");
+        return label === "" || bare(label) === bare(url2) ? url2 : `${label} (${url2})`;
+      }
+      case "custom_emoji":
+        return typeof value.alternative_text === "string" ? value.alternative_text : "";
+      case "mathematical_expression":
+        return typeof value.expression === "string" ? value.expression : "";
+      case "button": {
+        const button = isNode(value.button) ? value.button : {};
+        const label = this.text(button.text);
+        if (typeof button.url === "string" && /^https?:\/\//iu.test(button.url)) {
+          this.links.push(button.url);
+          return `${label} (${button.url})`;
+        }
+        return label;
+      }
+      case "anchor":
+        return "";
+      default:
+        return this.text(value.text);
+    }
+  }
+  caption(value) {
+    if (!isNode(value)) return "";
+    return [this.text(value.text), this.text(value.credit)].filter((part) => part.trim() !== "").join(" \u2014 ");
+  }
+  /** Blocks to paragraphs; media blocks give their file and their caption. */
+  blocks(value, depth = 0) {
+    if (!Array.isArray(value) || depth > 8) return [];
+    const out = [];
+    for (const block of value) {
+      if (!isNode(block)) continue;
+      switch (block.type) {
+        case "paragraph":
+        case "pre":
+        case "footer":
+        case "pullquote":
+          out.push(this.text(block.text));
+          if (block.type === "pullquote" && block.credit !== void 0) out.push(this.text(block.credit));
+          break;
+        case "heading":
+          out.push(this.text(block.text));
+          break;
+        case "list": {
+          const items = Array.isArray(block.items) ? block.items : [];
+          const lines = items.filter(isNode).map((item) => {
+            const label = typeof item.label === "string" && item.label !== "" ? item.label : "\u2022";
+            const [first2 = "", ...rest] = this.blocks(item.blocks, depth + 1);
+            const tail = rest.flatMap((part) => part.split("\n")).map((line) => `   ${line}`);
+            const [head = "", ...firstRest] = first2.split("\n");
+            return [`${label} ${head}`.trimEnd(), ...firstRest.map((line) => `   ${line}`), ...tail].join("\n");
+          });
+          out.push(lines.join("\n"));
+          break;
+        }
+        case "blockquote":
+        case "expandable_blockquote":
+          out.push(...this.blocks(block.blocks, depth + 1));
+          if (block.credit !== void 0) out.push(this.text(block.credit));
+          break;
+        case "details":
+          out.push(this.text(block.summary), ...this.blocks(block.blocks, depth + 1));
+          break;
+        case "collage":
+        case "slideshow":
+          out.push(...this.blocks(block.blocks, depth + 1), this.caption(block.caption));
+          break;
+        case "table": {
+          const rows = Array.isArray(block.cells) ? block.cells : [];
+          out.push(
+            rows.filter(Array.isArray).map((row) => row.filter(isNode).map((cell) => this.text(cell.text)).join(" | ")).join("\n"),
+            this.text(block.caption)
+          );
+          break;
+        }
+        case "buttons": {
+          const buttons = Array.isArray(block.buttons) ? block.buttons : [];
+          out.push(buttons.map((button) => this.text({ type: "button", button })).filter((part) => part !== "").join(" \xB7 "));
+          break;
+        }
+        case "photo": {
+          const id = largestPhoto(block.photo);
+          if (id !== null) this.media.push({ kind: "photo", url: null, fileId: id });
+          out.push(this.caption(block.caption));
+          break;
+        }
+        case "video":
+        case "animation":
+        case "document": {
+          const id = fileId(block[block.type]);
+          if (id !== null) this.media.push({ kind: block.type, url: null, fileId: id });
+          out.push(this.caption(block.caption));
+          break;
+        }
+        case "map": {
+          const location = isNode(block.location) ? block.location : {};
+          const lat = typeof location.latitude === "number" ? location.latitude : null;
+          const lon = typeof location.longitude === "number" ? location.longitude : null;
+          if (lat !== null && lon !== null) {
+            const url2 = `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}`;
+            this.links.push(url2);
+            out.push(`\u041A\u0430\u0440\u0442\u0430: ${lat.toFixed(5)}, ${lon.toFixed(5)} (${url2})`);
+          }
+          out.push(this.caption(block.caption));
+          break;
+        }
+        case "audio":
+        case "voice_note":
+          out.push(this.caption(block.caption));
+          break;
+        case "mathematical_expression":
+          out.push(typeof block.expression === "string" ? block.expression : "");
+          break;
+        default:
+          if (block.text !== void 0) out.push(this.text(block.text));
+          if (Array.isArray(block.blocks)) out.push(...this.blocks(block.blocks, depth + 1));
+      }
+    }
+    return out.filter((part) => part.trim() !== "");
+  }
+};
+function richToContent(message) {
+  if (message === null || message === void 0) return { text: "", links: [], media: [] };
+  const collector = new Collector();
+  const text3 = collector.blocks(message.blocks).join("\n\n").replace(/[ \t]+\n/gu, "\n").replace(/\n{3,}/gu, "\n\n").trim();
+  return { text: text3, links: [...new Set(collector.links)], media: collector.media.slice(0, 10) };
+}
+
+// src/tgcontent.ts
+function entitiesToPlain(text3, entities) {
+  const links = [];
+  const hidden = entities.filter((entity) => entity.type === "text_link" && entity.url).sort((left, right) => right.offset - left.offset);
+  let result = text3;
+  for (const entity of hidden) {
+    const end2 = entity.offset + entity.length;
+    result = `${result.slice(0, end2)} (${entity.url})${result.slice(end2)}`;
+    links.push(entity.url);
+  }
+  for (const entity of entities) {
+    if (entity.type === "url") links.push(text3.slice(entity.offset, entity.offset + entity.length));
+  }
+  return { text: result, links: links.map((link) => /^https?:\/\//iu.test(link) ? link : `https://${link}`) };
+}
+function messageText(message) {
+  const raw = message.text ?? message.caption;
+  if (raw !== void 0 && raw.trim() !== "") return entitiesToPlain(raw, message.entities ?? message.caption_entities ?? []);
+  if (message.rich_message !== void 0) {
+    const rich = richToContent(message.rich_message);
+    return { text: rich.text, links: rich.links };
+  }
+  return { text: raw ?? "", links: [] };
+}
+function messageMedia(message) {
+  if (message.photo !== void 0 && message.photo.length > 0) {
+    return [{ kind: "photo", url: null, fileId: message.photo[message.photo.length - 1].file_id }];
+  }
+  if (message.video !== void 0) return [{ kind: "video", url: null, fileId: message.video.file_id }];
+  if (message.animation !== void 0) return [{ kind: "animation", url: null, fileId: message.animation.file_id }];
+  if (message.document !== void 0) return [{ kind: "document", url: null, fileId: message.document.file_id }];
+  if (message.rich_message !== void 0) return richToContent(message.rich_message).media;
+  return [];
 }
 
 // src/bot.ts
@@ -89470,20 +89672,6 @@ function entitiesToHtml(text3, entities) {
     html3 += `${open2}${escapeHtml(text3.slice(start, end2))}${close}`;
   }
   return html3;
-}
-function entitiesToPlain(text3, entities) {
-  const links = [];
-  const hidden = entities.filter((entity) => entity.type === "text_link" && entity.url).sort((left, right) => right.offset - left.offset);
-  let result = text3;
-  for (const entity of hidden) {
-    const end2 = entity.offset + entity.length;
-    result = `${result.slice(0, end2)} (${entity.url})${result.slice(end2)}`;
-    links.push(entity.url);
-  }
-  for (const entity of entities) {
-    if (entity.type === "url") links.push(text3.slice(entity.offset, entity.offset + entity.length));
-  }
-  return { text: result, links: links.map((link) => /^https?:\/\//iu.test(link) ? link : `https://${link}`) };
 }
 var HELP = [
   "<b>\u0427\u0442\u043E \u044F \u0443\u043C\u0435\u044E</b>",
@@ -89551,16 +89739,7 @@ function originIdOf(message) {
   return message.forward_origin?.message_id ?? message.message_id;
 }
 function hasText(message) {
-  return (message.text ?? message.caption ?? "").trim().length >= MIN_TEXT;
-}
-function mediaOf(message) {
-  if (message.photo !== void 0 && message.photo.length > 0) {
-    return { kind: "photo", url: null, fileId: message.photo[message.photo.length - 1].file_id };
-  }
-  if (message.video !== void 0) return { kind: "video", url: null, fileId: message.video.file_id };
-  if (message.animation !== void 0) return { kind: "animation", url: null, fileId: message.animation.file_id };
-  if (message.document !== void 0) return { kind: "document", url: null, fileId: message.document.file_id };
-  return null;
+  return messageText(message).text.trim().length >= MIN_TEXT;
 }
 function groupMaterial(messages) {
   const units = [];
@@ -89595,7 +89774,8 @@ function describeMaterial(messages) {
     const origin = message.forward_origin;
     const where = origin === void 0 ? "\u0441\u0432\u043E\u0451" : origin.chat?.username !== void 0 ? `@${origin.chat.username}/${origin.message_id ?? "?"}` : `${origin.type}${origin.chat === void 0 ? "" : ` ${origin.chat.id}`}`;
     const keys = Object.keys(message).filter((key) => !["message_id", "date", "chat", "from", "forward_origin"].includes(key));
-    return `${where}: \u0442\u0435\u043A\u0441\u0442 ${(message.text ?? "").length}, \u043F\u043E\u0434\u043F\u0438\u0441\u044C ${(message.caption ?? "").length}${kinds.length > 0 ? `, ${kinds.join("+")}` : ""}${message.media_group_id === void 0 ? "" : ", \u0430\u043B\u044C\u0431\u043E\u043C"}; \u043F\u043E\u043B\u044F: ${keys.join(",")}`;
+    const rich = message.rich_message === void 0 ? "" : `, rich: \u0431\u043B\u043E\u043A\u043E\u0432 ${message.rich_message.blocks?.length ?? 0}, \u0442\u0435\u043A\u0441\u0442 ${messageText(message).text.length}`;
+    return `${where}: \u0442\u0435\u043A\u0441\u0442 ${(message.text ?? "").length}, \u043F\u043E\u0434\u043F\u0438\u0441\u044C ${(message.caption ?? "").length}${rich}${kinds.length > 0 ? `, ${kinds.join("+")}` : ""}${message.media_group_id === void 0 ? "" : ", \u0430\u043B\u044C\u0431\u043E\u043C"}; \u043F\u043E\u043B\u044F: ${keys.join(",")}`;
   });
   return `${messages.length} \u0441\u043E\u043E\u0431\u0449. \u2014 ${parts.join(" | ")}`.slice(0, 900);
 }
@@ -90001,6 +90181,11 @@ ${HELP}`);
       return;
     }
     this.editMode = null;
+    const origin = message.forward_origin;
+    if (origin?.type === "user" && origin.sender_user !== void 0 && origin.sender_user.id === this.engine.botId()) {
+      await reply("\u042D\u0442\u043E \u043C\u043E\u0451 \u0441\u043E\u0431\u0441\u0442\u0432\u0435\u043D\u043D\u043E\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435: \u044D\u0442\u043E\u0442 \u0441\u044E\u0436\u0435\u0442 \u0443\u0436\u0435 \u0432 \u0440\u0430\u0431\u043E\u0442\u0435. \u0427\u0442\u043E\u0431\u044B \u043F\u043E\u0434\u0433\u043E\u0442\u043E\u0432\u0438\u0442\u044C \u043F\u043E\u0441\u0442, \u043F\u0435\u0440\u0435\u0448\u043B\u0438\u0442\u0435 \u0438\u0441\u0445\u043E\u0434\u043D\u044B\u0439 \u043F\u043E\u0441\u0442 \u0438\u0437 \u043A\u0430\u043D\u0430\u043B\u0430.");
+      return;
+    }
     this.bufferMaterial(chatId, message, reply);
   }
   bufferMaterial(chatId, message, reply) {
@@ -90046,7 +90231,7 @@ ${HELP}`);
     const group = unit.find((item) => item.media_group_id !== void 0)?.media_group_id;
     const earlier = group === void 0 ? void 0 : this.recentAlbums.get(group);
     if (earlier !== void 0 && !unit.some(hasText)) {
-      const media = unit.map(mediaOf).filter((item) => item !== null);
+      const media = unit.flatMap(messageMedia);
       if (this.engine.appendManualMedia(earlier.storyId, media)) return;
     }
     const storyId = await this.acceptMaterial(unit, reply, signal);
@@ -90176,10 +90361,9 @@ ${failed.join("\n")}`);
   /** One message, or the messages of one album, sent or forwarded by the owner as material for a post. */
   async acceptMaterial(messages, reply, signal) {
     const ordered = [...messages].sort((left, right) => originIdOf(left) - originIdOf(right));
-    const withText = ordered.find((item) => (item.text ?? item.caption ?? "").trim() !== "") ?? ordered[0];
-    const raw = withText.text ?? withText.caption ?? "";
-    let { text: text3, links } = entitiesToPlain(raw, withText.entities ?? withText.caption_entities ?? []);
-    const media = ordered.map(mediaOf).filter((item) => item !== null);
+    const withText = ordered.find((item) => messageText(item).text.trim() !== "") ?? ordered[0];
+    let { text: text3, links } = messageText(withText);
+    const media = ordered.flatMap(messageMedia).slice(0, 10);
     const firstOrigin = ordered.find((item) => item.forward_origin !== void 0)?.forward_origin;
     const channelName = firstOrigin?.type === "channel" ? firstOrigin.chat?.username : void 0;
     let originalId = null;
@@ -96281,7 +96465,7 @@ function getLoad(parse10, render3) {
       const elements = typeof selector === "string" && isHtml(selector) ? (
         // $(<html>)
         parse10(selector, options2, false, null).children
-      ) : isNode(selector) ? (
+      ) : isNode2(selector) ? (
         // $(dom)
         [selector]
       ) : Array.isArray(selector) ? (
@@ -96329,7 +96513,7 @@ function getLoad(parse10, render3) {
     return initialize;
   };
 }
-function isNode(obj) {
+function isNode2(obj) {
   return (
     // @ts-expect-error: TS doesn't know about the `name` property.
     !!obj.name || // @ts-expect-error: TS doesn't know about the `type` property.
@@ -104792,6 +104976,10 @@ function parseChannelPage(html3, channel) {
     ).length > 0) {
       media.push({ kind: "other", url: null, thumb: null });
     }
+    const placeholder = message.find(".message_media_not_supported_wrap").filter((__, item) => $2(item).closest(".tgme_widget_message_video_player, .media_not_supported_cont").length === 0);
+    if (placeholder.length > 0 && text3.trim() === "" && media.length === 0) {
+      media.push({ kind: "other", url: null, thumb: null, unsupported: true });
+    }
     const forwarded = message.find(".tgme_widget_message_forwarded_from_name").first();
     const viewsRaw = message.find(".tgme_widget_message_views").first().text();
     posts.push({
@@ -104937,15 +105125,6 @@ function defaultAccount(config2) {
   if (!account.media || account.apiId === null || account.apiHash === "" || account.session === "") return null;
   return new TelegramAccount({ apiId: account.apiId, apiHash: account.apiHash }, account.session, config2.network.proxy);
 }
-function mediaOfMessage(message) {
-  if (message.photo !== void 0 && message.photo.length > 0) {
-    return { kind: "photo", url: null, fileId: message.photo[message.photo.length - 1].file_id };
-  }
-  if (message.video !== void 0) return { kind: "video", url: null, fileId: message.video.file_id };
-  if (message.animation !== void 0) return { kind: "animation", url: null, fileId: message.animation.file_id };
-  if (message.document !== void 0) return { kind: "document", url: null, fileId: message.document.file_id };
-  return null;
-}
 var EngineError = class extends Error {
   constructor(message) {
     super(message);
@@ -105032,6 +105211,10 @@ var Engine = class {
   accountProblem = null;
   accountBlocked = false;
   captures = /* @__PURE__ */ new Map();
+  /** Failed tries to read a post that only Telegram can show; after three it is left to the filter. */
+  telegramAttempts = /* @__PURE__ */ new Map();
+  /** When such a post may be tried again: a minute after the first failure, five after the second. */
+  telegramRetryAt = /* @__PURE__ */ new Map();
   /** Forwards whose wait has ended; if they still arrive, they are not hand-sent material. Key -> until when. */
   lateForwards = /* @__PURE__ */ new Map();
   login = null;
@@ -105391,30 +105574,35 @@ var Engine = class {
           await this.draft(rewrite.storyId, signal, { instruction: rewrite.instruction, rewrite: true });
           this.rewriteQueue.shift();
           worked = true;
-        } else if (this.store.countNewPosts() > 0) {
-          const outcome = await triageBatch(ctx);
-          for (const postId of outcome.unresolved) {
-            const attempts = (this.triageAttempts.get(postId) ?? 0) + 1;
-            this.triageAttempts.set(postId, attempts);
-            if (attempts >= 3) {
-              this.store.settlePost(postId, { state: "skipped", skipReason: "\u043C\u043E\u0434\u0435\u043B\u044C \u043D\u0435 \u0434\u0430\u043B\u0430 \u043E\u0446\u0435\u043D\u043A\u0443" });
-              this.triageAttempts.delete(postId);
-            }
-          }
-          worked = outcome.processed > 0;
-          if (outcome.processed > 0) {
-            this.log(
-              "info",
-              "triage",
-              `\u0420\u0430\u0437\u043E\u0431\u0440\u0430\u043D\u043E \u043F\u043E\u0441\u0442\u043E\u0432: ${outcome.processed}. \u0412 \u043E\u0447\u0435\u0440\u0435\u0434\u044C: ${outcome.candidates}, \u043F\u043E\u0432\u0442\u043E\u0440\u043E\u0432: ${outcome.duplicates}, \u043E\u0442\u0441\u0435\u044F\u043D\u043E: ${outcome.filtered + outcome.skipped}`
-            );
-            this.platform.changed();
-          }
         } else {
-          const next2 = this.store.nextCandidates(1)[0];
-          if (next2 !== void 0) {
-            await this.draft(next2.id, signal);
-            worked = true;
+          const telegram = await this.readPostsThroughTelegram(config2, signal);
+          const ready = this.store.newPosts(500).filter((post) => !telegram.held.has(post.id)).slice(0, TRIAGE_BATCH * 3);
+          worked = telegram.read > 0;
+          if (ready.length > 0) {
+            const outcome = await triageBatch(ctx, ready.map((post) => post.id));
+            for (const postId of outcome.unresolved) {
+              const attempts = (this.triageAttempts.get(postId) ?? 0) + 1;
+              this.triageAttempts.set(postId, attempts);
+              if (attempts >= 3) {
+                this.store.settlePost(postId, { state: "skipped", skipReason: "\u043C\u043E\u0434\u0435\u043B\u044C \u043D\u0435 \u0434\u0430\u043B\u0430 \u043E\u0446\u0435\u043D\u043A\u0443" });
+                this.triageAttempts.delete(postId);
+              }
+            }
+            worked = worked || outcome.processed > 0;
+            if (outcome.processed > 0) {
+              this.log(
+                "info",
+                "triage",
+                `\u0420\u0430\u0437\u043E\u0431\u0440\u0430\u043D\u043E \u043F\u043E\u0441\u0442\u043E\u0432: ${outcome.processed}. \u0412 \u043E\u0447\u0435\u0440\u0435\u0434\u044C: ${outcome.candidates}, \u043F\u043E\u0432\u0442\u043E\u0440\u043E\u0432: ${outcome.duplicates}, \u043E\u0442\u0441\u0435\u044F\u043D\u043E: ${outcome.filtered + outcome.skipped}`
+              );
+              this.platform.changed();
+            }
+          } else {
+            const next2 = this.store.nextCandidates(1)[0];
+            if (next2 !== void 0) {
+              await this.draft(next2.id, signal);
+              worked = true;
+            }
           }
         }
         if (this.pipelineLastError !== null) {
@@ -105713,7 +105901,14 @@ var Engine = class {
     return true;
   }
   acceptManual(input2) {
-    const sameMessage = this.store.getPostByRef(input2.sourceHandle, input2.msgId);
+    let sameMessage = this.store.getPostByRef(input2.sourceHandle, input2.msgId);
+    if (sameMessage !== void 0 && sameMessage.story_id === null && sameMessage.text.trim().length < input2.text.trim().length) {
+      this.store.setPostText(sameMessage.id, input2.text, JSON.stringify(input2.links), input2.fingerprint);
+      if (input2.media.length > 0 || parseMedia(sameMessage.media_json).some((item) => item.unsupported === true)) {
+        this.store.setPostMedia(sameMessage.id, JSON.stringify(input2.media));
+      }
+      sameMessage = this.store.getPostByRef(input2.sourceHandle, input2.msgId);
+    }
     const twin = sameMessage?.story_id != null ? sameMessage : this.store.findPostByFingerprint(input2.fingerprint, -1);
     let knownStory = twin?.story_id == null ? void 0 : this.store.getStory(twin.story_id);
     if (knownStory !== void 0 && knownStory.duplicate_of !== null) {
@@ -106125,6 +106320,10 @@ var Engine = class {
     this.account ??= this.accountFactory(config2);
     return this.account;
   }
+  /** The bot's own user id, once it has started. */
+  botId() {
+    return this.botUser?.id ?? null;
+  }
   /**
    * Called by the bot for every message it gets. A message the account just
    * forwarded is taken as media for the post it came from and handled no
@@ -106156,7 +106355,7 @@ var Engine = class {
     const posts = this.store.postsOfStory(story.id).slice(0, 4);
     const wanted = posts.filter((post) => {
       if (post.media_checked_at !== null || post.source_handle === "manual") return false;
-      const media = parseMedia(post.media_json);
+      const media = parseMedia(post.media_json).filter((item) => item.unsupported !== true);
       return media.length > 0 && media.some((item) => item.fileId === void 0);
     });
     if (wanted.length === 0) return;
@@ -106168,8 +106367,51 @@ var Engine = class {
       if (this.accountBlocked || this.account === null) return;
     }
   }
+  /**
+   * Before the filter: posts the web preview could not show at all (Telegram's
+   * rich formatted posts) are read through the account, the same way as media,
+   * so the filter and the writer get their text. Without an account they are
+   * skipped with a reason that says so.
+   */
+  /**
+   * Reads up to ten of them now. Returns how many were tried and which still
+   * wait: while the account can be used, a post waits up to half an hour and
+   * three tries; without an account (or once it is blocked) nothing waits and
+   * the filter skips such posts with a reason that names the account.
+   */
+  async readPostsThroughTelegram(config2, signal) {
+    const none = { held: /* @__PURE__ */ new Set(), read: 0 };
+    if (this.store.postsNeedingTelegram(1).length === 0) return none;
+    const account = await this.accountFor(config2);
+    if (account === null) return none;
+    let read = 0;
+    const username = this.botUser?.username;
+    if (this.runsBot && username !== void 0 && this.botState === "ok") {
+      const due = this.store.postsNeedingTelegram(500).filter((post) => (this.telegramRetryAt.get(post.id) ?? 0) <= Date.now());
+      for (const post of due.slice(0, 10)) {
+        if (signal.aborted) break;
+        await this.takePostMedia(account, post, username, signal);
+        read += 1;
+        if (this.accountBlocked || this.account === null) break;
+      }
+    }
+    if (this.accountBlocked) return { held: /* @__PURE__ */ new Set(), read };
+    const held = /* @__PURE__ */ new Set();
+    for (const post of this.store.postsNeedingTelegram(500)) {
+      const waited = Date.now() - new Date(post.created_at).getTime();
+      if (waited < 30 * 6e4 && (this.telegramAttempts.get(post.id) ?? 0) < 3) held.add(post.id);
+    }
+    return { held, read };
+  }
   async takePostMedia(account, post, botUsername, signal) {
     const handle = post.source_handle.toLowerCase();
+    const needsText = post.text.trim() === "" && parseMedia(post.media_json).some((item) => item.unsupported === true);
+    const giveUpOrRetry = () => {
+      const attempts = (this.telegramAttempts.get(post.id) ?? 0) + 1;
+      this.telegramAttempts.set(post.id, attempts);
+      this.telegramRetryAt.set(post.id, Date.now() + (attempts === 1 ? 6e4 : 3e5));
+      if (!needsText || attempts >= 3) this.store.setPostMedia(post.id, null);
+    };
     let capture = null;
     let arrived = Promise.resolve();
     const keys = [];
@@ -106198,12 +106440,24 @@ var Engine = class {
       signal.removeEventListener("abort", stop);
       if (signal.aborted) return;
       const got = capture?.got ?? /* @__PURE__ */ new Map();
-      const media = [...got.entries()].sort(([left], [right]) => left - right).map(([, message]) => mediaOfMessage(message)).filter((item) => item !== null);
-      if (media.length > 0 && (outcome === "ok" || media.length >= parseMedia(post.media_json).length)) {
+      const messages = [...got.entries()].sort(([left], [right]) => left - right).map(([, message]) => message);
+      const media = messages.flatMap(messageMedia).slice(0, 10);
+      const content = post.text.trim() === "" ? messages.map(messageText).find((item) => item.text.trim() !== "") : void 0;
+      if (content !== void 0) {
+        this.store.setPostText(post.id, content.text, JSON.stringify(content.links), fingerprint(content.text));
         this.store.setPostMedia(post.id, JSON.stringify(media));
+        this.telegramAttempts.delete(post.id);
+      } else if (needsText) {
+        giveUpOrRetry();
+        if (outcome === "timeout") this.log("warn", "account", `\u041F\u043E\u0441\u0442 ${post.url} \u0432 \u043D\u043E\u0432\u043E\u043C \u0444\u043E\u0440\u043C\u0430\u0442\u0435 \u043D\u0435 \u043F\u0440\u0438\u0448\u0451\u043B \u0431\u043E\u0442\u0443 \u0432\u043E\u0432\u0440\u0435\u043C\u044F; \u043F\u043E\u043F\u0440\u043E\u0431\u0443\u044E \u0435\u0449\u0451 \u0440\u0430\u0437.`);
       } else {
-        this.store.setPostMedia(post.id, null);
-        if (outcome === "timeout") this.log("warn", "account", `\u041C\u0435\u0434\u0438\u0430 \u043F\u043E\u0441\u0442\u0430 ${post.url} \u043D\u0435 \u043F\u0440\u0438\u0448\u043B\u0438 \u0431\u043E\u0442\u0443 \u0432\u043E\u0432\u0440\u0435\u043C\u044F; \u0431\u0435\u0440\u0443 \u0438\u0437 \u0432\u0435\u0431-\u0432\u0435\u0440\u0441\u0438\u0438.`);
+        const webMedia = parseMedia(post.media_json).filter((item) => item.unsupported !== true).length;
+        if (media.length > 0 && (outcome === "ok" || media.length >= webMedia)) {
+          this.store.setPostMedia(post.id, JSON.stringify(media));
+        } else {
+          this.store.setPostMedia(post.id, null);
+          if (outcome === "timeout") this.log("warn", "account", `\u041C\u0435\u0434\u0438\u0430 \u043F\u043E\u0441\u0442\u0430 ${post.url} \u043D\u0435 \u043F\u0440\u0438\u0448\u043B\u0438 \u0431\u043E\u0442\u0443 \u0432\u043E\u0432\u0440\u0435\u043C\u044F; \u0431\u0435\u0440\u0443 \u0438\u0437 \u0432\u0435\u0431-\u0432\u0435\u0440\u0441\u0438\u0438.`);
+        }
       }
       if (this.accountProblem !== null) {
         this.accountProblem = null;
@@ -106224,12 +106478,13 @@ var Engine = class {
       if (error62.code === "failed") {
         this.accountProblem = error62.message;
         this.saveRuntime();
-        this.log("warn", "account", `\u0410\u043A\u043A\u0430\u0443\u043D\u0442 Telegram: ${error62.message}. \u041C\u0435\u0434\u0438\u0430 \u043F\u043E\u0441\u0442\u0430 ${post.url} \u043F\u043E\u043A\u0430 \u0438\u0437 \u0432\u0435\u0431-\u0432\u0435\u0440\u0441\u0438\u0438.`);
-        this.store.setPostMedia(post.id, null);
+        this.log("warn", "account", `\u0410\u043A\u043A\u0430\u0443\u043D\u0442 Telegram: ${error62.message}. ${needsText ? `\u041F\u043E\u0441\u0442 ${post.url} \u043F\u043E\u043F\u0440\u043E\u0431\u0443\u044E \u043F\u0440\u043E\u0447\u0438\u0442\u0430\u0442\u044C \u0435\u0449\u0451 \u0440\u0430\u0437.` : `\u041C\u0435\u0434\u0438\u0430 \u043F\u043E\u0441\u0442\u0430 ${post.url} \u043F\u043E\u043A\u0430 \u0438\u0437 \u0432\u0435\u0431-\u0432\u0435\u0440\u0441\u0438\u0438.`}`);
+        giveUpOrRetry();
         await this.closeAccount(false);
         return;
       }
-      this.store.setPostMedia(post.id, null);
+      if (error62.code === "flood") giveUpOrRetry();
+      else this.store.setPostMedia(post.id, null);
       this.log("warn", "account", `\u041C\u0435\u0434\u0438\u0430 \u043F\u043E\u0441\u0442\u0430 ${post.url} \u0447\u0435\u0440\u0435\u0437 \u0430\u043A\u043A\u0430\u0443\u043D\u0442 \u043D\u0435 \u0432\u0437\u044F\u0442\u044C: ${error62.message}. \u0411\u0435\u0440\u0443 \u0438\u0437 \u0432\u0435\u0431-\u0432\u0435\u0440\u0441\u0438\u0438.`);
     } finally {
       for (const key of keys) {
