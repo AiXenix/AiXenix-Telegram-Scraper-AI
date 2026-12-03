@@ -21,7 +21,7 @@ const REDACTED = "***";
 const REJECT_REASONS = ["не по теме", "уже было", "слабая новость", "реклама"];
 
 const STATUS_LABEL: Record<StoryStatus, string> = {
-  candidate: "ждёт черновика",
+  candidate: "ждёт решения",
   proposed: "ждёт решения",
   publishing: "публикуется",
   published: "опубликовано",
@@ -118,7 +118,7 @@ function DraftPreview({ html }: { html: string }) {
   );
 }
 
-function StoryCard({ story, rpc, onChanged }: { story: StoryView; rpc: Rpc; onChanged: () => void }) {
+function StoryCard({ story, rpc, onChanged, reviewDrafts }: { story: StoryView; rpc: Rpc; onChanged: () => void; reviewDrafts: boolean }) {
   const { busy, error, run, clearError } = useAction();
   const [mode, setMode] = useState<"view" | "edit" | "instruct" | "reject">("view");
   const [text, setText] = useState("");
@@ -258,10 +258,19 @@ function StoryCard({ story, rpc, onChanged }: { story: StoryView; rpc: Rpc; onCh
               </Button>
             </>
           ) : null}
-          {story.status === "candidate" ? (
-            <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => decide("reject", { reason: null })}>
-              Отказать
-            </Button>
+          {story.status === "candidate" && story.approved ? <Badge variant="secondary">пишу пост и публикую…</Badge> : null}
+          {story.status === "candidate" && !story.approved ? (
+            <>
+              {/* With draft review the post is checked first, so a story waiting for its draft can only be turned down. */}
+              {reviewDrafts ? null : (
+                <Button size="sm" disabled={busy !== null} onClick={() => decide("publish")}>
+                  Принять
+                </Button>
+              )}
+              <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => decide("reject", { reason: null })}>
+                {reviewDrafts ? "Отказать" : "Отклонить"}
+              </Button>
+            </>
           ) : null}
           {story.status === "filtered" || story.status === "rejected" || story.status === "failed" ? (
             <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => decide("restore")}>
@@ -327,6 +336,7 @@ function StoryList({
   searchable,
   refreshKey,
   onChanged,
+  reviewDrafts = false,
 }: {
   rpc: Rpc;
   statuses: StoryStatus[];
@@ -334,6 +344,7 @@ function StoryList({
   searchable?: boolean;
   refreshKey: number;
   onChanged: () => void;
+  reviewDrafts?: boolean;
 }) {
   const [stories, setStories] = useState<StoryView[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -369,7 +380,7 @@ function StoryList({
       ) : stories.length === 0 ? (
         <Empty>{empty}</Empty>
       ) : (
-        stories.map((story) => <StoryCard key={`${story.id}:${story.draftVersion}:${story.status}`} story={story} rpc={rpc} onChanged={onChanged} />)
+        stories.map((story) => <StoryCard key={`${story.id}:${story.draftVersion}:${story.status}`} story={story} rpc={rpc} onChanged={onChanged} reviewDrafts={reviewDrafts} />)
       )}
       {stories !== null && stories.length >= limit && limit < 100 ? (
         <Button variant="outline" size="sm" onClick={() => setLimit(100)}>
@@ -776,6 +787,16 @@ function SettingsTab({ rpc, overview, onChanged }: { rpc: Rpc; overview: Overvie
             </span>
           </span>
         </label>
+        <label className="flex items-start gap-2 text-sm">
+          <Switch checked={config.editorial.reviewDrafts} onCheckedChange={(value) => edit((draft) => { draft.editorial.reviewDrafts = value; })} aria-label="Проверять текст ИИ перед публикацией" className="mt-0.5" />
+          <span>
+            Проверять текст ИИ перед публикацией
+            <span className="block text-xs text-muted-foreground">
+              Выключено: бот присылает сам пост из канала с кнопками «Принять» и «Отклонить»; «Принять» переписывает его в стиле канала и сразу публикует, а то же
+              сообщение показывает итог. Включено: после оригинала бот присылает готовый текст с кнопками «Разместить», «Другой вариант», «Править».
+            </span>
+          </span>
+        </label>
         <label className="flex items-center gap-2 text-sm">
           <Switch checked={config.editorial.skipAds} onCheckedChange={(value) => edit((draft) => { draft.editorial.skipAds = value; })} aria-label="Не предлагать рекламу" />
           Не предлагать посты с пометкой рекламы (#реклама, erid)
@@ -1034,6 +1055,7 @@ function NewsdeskPage() {
               statuses={["proposed", "publishing", "candidate", "failed"]}
               refreshKey={refreshKey}
               onChanged={refresh}
+              reviewDrafts={overview?.pipeline.reviewDrafts ?? false}
               empty={
                 overview !== null && overview.newPosts > 0
                   ? `Предложений пока нет. Ждут разбора постов: ${overview.newPosts}.`

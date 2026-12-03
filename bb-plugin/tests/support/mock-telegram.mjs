@@ -6,6 +6,7 @@
 //   POST /_test/update   deliver an update to the bot ({ message } or { callback_query })
 //   GET  /_test/state    everything the bot has sent so far
 //   POST /_test/too-old  {"ids": [...]} messages that, like real ones over 48 hours old, cannot be deleted
+//   POST /_test/fail     {"method": "sendMessage", "description": "...", "times": 1, "chatId": "111", "code": 400} refuse the next calls
 import { createServer } from "node:http";
 
 const ALLOWED_TAGS = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote", "tg-spoiler"]);
@@ -76,6 +77,8 @@ export function startMockTelegram({ port = 0, longPollMs = 800 } = {}) {
     answers: [],
     deleted: [],
     tooOld: new Set(),
+    /** Calls to refuse: { method, description, times, chatId? }. */
+    failures: [],
     waiters: [],
   };
 
@@ -162,12 +165,12 @@ export function startMockTelegram({ port = 0, longPollMs = 800 } = {}) {
     sendPhoto(params, files) {
       const chatId = requireChat(params);
       const media = mediaInput(params, files, "photo", "photo");
-      return apiMessage(record(chatId, { media, reply_to: params.reply_parameters?.message_id ?? null, ...caption(params, 1024) }));
+      return apiMessage(record(chatId, { media, keyboard: params.reply_markup?.inline_keyboard ?? null, reply_to: params.reply_parameters?.message_id ?? null, ...caption(params, 1024) }));
     },
     sendVideo(params, files) {
       const chatId = requireChat(params);
       const media = mediaInput(params, files, "video", "video");
-      return apiMessage(record(chatId, { media, reply_to: params.reply_parameters?.message_id ?? null, ...caption(params, 1024) }));
+      return apiMessage(record(chatId, { media, keyboard: params.reply_markup?.inline_keyboard ?? null, reply_to: params.reply_parameters?.message_id ?? null, ...caption(params, 1024) }));
     },
     sendMediaGroup(params, files) {
       const chatId = requireChat(params);
@@ -187,7 +190,8 @@ export function startMockTelegram({ port = 0, longPollMs = 800 } = {}) {
       const message = state.messages.find(
         (candidate) => candidate.message_id === Number(params.message_id) && candidate.chat_id === String(params.chat_id),
       );
-      if (message === undefined || message.text === undefined) throw new Error("Bad Request: message to edit not found");
+      if (message === undefined) throw new Error("Bad Request: message to edit not found");
+      if (message.text === undefined) throw new Error("Bad Request: there is no text in the message to edit");
       const visible = parseTelegramHtml(params.text);
       const keyboard = params.reply_markup?.inline_keyboard ?? [];
       if (message.text === params.text && JSON.stringify(message.keyboard ?? []) === JSON.stringify(keyboard)) {
@@ -195,6 +199,23 @@ export function startMockTelegram({ port = 0, longPollMs = 800 } = {}) {
       }
       message.text = params.text;
       message.visible = visible;
+      message.keyboard = keyboard.length === 0 ? null : keyboard;
+      message.edits = (message.edits ?? 0) + 1;
+      return apiMessage(message);
+    },
+    editMessageCaption(params) {
+      const message = state.messages.find(
+        (candidate) => candidate.message_id === Number(params.message_id) && candidate.chat_id === String(params.chat_id),
+      );
+      if (message === undefined) throw new Error("Bad Request: message to edit not found");
+      if (message.media === undefined) throw new Error("Bad Request: there is no caption in the message to edit");
+      const edited = caption(params, 1024);
+      const keyboard = params.reply_markup?.inline_keyboard ?? [];
+      if (message.caption === edited.caption && JSON.stringify(message.keyboard ?? []) === JSON.stringify(keyboard)) {
+        throw new Error("Bad Request: message is not modified");
+      }
+      message.caption = edited.caption;
+      message.visible = edited.visible;
       message.keyboard = keyboard.length === 0 ? null : keyboard;
       message.edits = (message.edits ?? 0) + 1;
       return apiMessage(message);
@@ -258,6 +279,11 @@ export function startMockTelegram({ port = 0, longPollMs = 800 } = {}) {
         send(200, { ok: true });
         return;
       }
+      if (url.pathname === "/_test/fail") {
+        state.failures.push({ times: 1, ...JSON.parse(body.toString("utf8")) });
+        send(200, { ok: true });
+        return;
+      }
       if (url.pathname === "/_test/update") {
         const update = JSON.parse(body.toString("utf8"));
         if (update.message !== undefined) {
@@ -297,9 +323,17 @@ export function startMockTelegram({ port = 0, longPollMs = 800 } = {}) {
         params = JSON.parse(body.toString("utf8"));
       }
       state.calls.push({ method: match[2], chat_id: params.chat_id === undefined ? null : String(params.chat_id), at: Date.now() });
+      const failure = state.failures.find(
+        (item) => item.times > 0 && item.method === match[2] && (item.chatId === undefined || String(params.chat_id) === String(item.chatId)),
+      );
+      if (failure !== undefined) {
+        failure.times -= 1;
+        throw Object.assign(new Error(failure.description ?? "Bad Request: refused by the test"), { code: failure.code ?? 400 });
+      }
       send(200, { ok: true, result: await method(params, files) });
     } catch (cause) {
-      send(400, { ok: false, error_code: 400, description: cause instanceof Error ? cause.message : String(cause) });
+      const code = typeof cause?.code === "number" ? cause.code : 400;
+      send(code, { ok: false, error_code: code, description: cause instanceof Error ? cause.message : String(cause) });
     }
   });
 

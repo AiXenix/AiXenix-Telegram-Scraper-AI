@@ -330,6 +330,11 @@ export default async function plugin(bb: BbPluginApi) {
     },
     stories_list: ({ statuses, limit, offset, query }) => ({ stories: engine.listStories({ statuses, limit, offset, query }) }),
     story_decide: async ({ id, action, reason, instruction }) => {
+      const status = engine.store.getStory(id)?.status;
+      if (action === "publish" && (!(await engine.config()).editorial.reviewDrafts || status === "candidate" || status === "failed")) {
+        // Принять: the pipeline writes the post (unless it is written) and publishes it.
+        return { story: engine.storyView(await engine.approve(id).catch(refuse)) };
+      }
       if (action === "publish") {
         // Uploading media can take a while; publish in the background and let
         // the page follow the status. A failure lands in the story's lastError.
@@ -372,7 +377,7 @@ export default async function plugin(bb: BbPluginApi) {
     throw new PluginCliError(errorMessage(cause), { code: cause instanceof EngineError ? "refused" : "failed" });
   };
   const storyLine = (story: StoryView) =>
-    `№${story.id}  [${story.status}]${story.score === null ? "" : `  оценка ${story.score}`}  ${story.title}`;
+    `№${story.id}  [${story.status}${story.approved && (story.status === "candidate" || story.status === "proposed") ? ", принято" : ""}]${story.score === null ? "" : `  оценка ${story.score}`}  ${story.title}`;
   const parseId = (raw: string): number => {
     const id = Number.parseInt(raw, 10);
     if (!Number.isFinite(id)) throw new PluginCliError(`"${raw}" не похоже на номер сюжета`, { code: "bad_id" });
@@ -490,8 +495,11 @@ export default async function plugin(bb: BbPluginApi) {
             ...jsonOption,
           },
           async run(input) {
+            const status = input.options.status as StoryStatus;
+            // Without draft review a story waits for the decision before its post is written, as a candidate.
+            const waiting = status === "proposed" && !(await engine.config()).editorial.reviewDrafts;
             const stories = engine.listStories({
-              statuses: [input.options.status as StoryStatus],
+              statuses: waiting ? ["candidate", "proposed"] : [status],
               limit: Number(input.options.limit),
             });
             if (input.options.json === true) return { exitCode: 0, stdout: JSON.stringify(stories) };
@@ -524,6 +532,10 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: [{ name: "id", description: "Номер сюжета", required: true }],
           async run(input, ctx) {
             const story = await engine.decide(parseId(input.positionals.id as string), "publish", { signal: ctx.signal }).catch(fail);
+            if (story.status !== "published") {
+              // Without draft review this is Принять: the post is written and published in the background.
+              return { exitCode: 0, stdout: `Принято №${story.id}: пишу пост и публикую. Итог — в боте и в bb newsdesk show ${story.id}` };
+            }
             return { exitCode: 0, stdout: `Опубликовано: ${story.published_url ?? "(без ссылки)"}` };
           },
         }),

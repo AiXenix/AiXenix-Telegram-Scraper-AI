@@ -353,7 +353,9 @@ async function main(): Promise<number> {
       case "queue": {
         const status = (args.rest[0] ?? "proposed") as StoryStatus;
         if (!STATUSES.includes(status)) throw new EngineError(`Нет статуса "${status}". Есть: ${STATUSES.join(", ")}`);
-        const stories = engine.listStories({ statuses: [status], limit: 50 });
+        // Without draft review a story waits for the decision before its post is written, as a candidate.
+        const waiting = args.rest[0] === undefined && !(await engine.config()).editorial.reviewDrafts;
+        const stories = engine.listStories({ statuses: waiting ? ["candidate", "proposed"] : [status], limit: 50 });
         console.log(stories.length === 0 ? "Пусто" : stories.map(storyLine).join("\n"));
         return 0;
       }
@@ -378,6 +380,12 @@ async function main(): Promise<number> {
       }
       case "publish": {
         const story = await engine.decide(parseId(args.rest[0]), "publish", { signal: controller.signal });
+        if (story.status !== "published") {
+          // Принять: the running service (newsdesk run) writes the post and publishes it. Doing it here
+          // too could write and send it twice, so this command only records the decision.
+          console.log(`Принято №${story.id}. Пост напишет и опубликует запущенный сервис (newsdesk run); итог — в боте и в show ${story.id}`);
+          return 0;
+        }
         console.log(`Опубликовано: ${story.published_url ?? "(без ссылки)"}`);
         return 0;
       }

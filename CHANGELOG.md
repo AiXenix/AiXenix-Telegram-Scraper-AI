@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-03
+
+### Changed
+
+- One message per news item. The bot now sends the source post itself, as it is in its channel, with **✅ Принять** and **❌ Отклонить** on the same message: its text with bold, links, quotes and spoilers, its photo, video, GIF or file under the text when the text fits a caption (otherwise the text with a preview of the post), a link to the source and the story number. No model rewrites anything before the decision.
+- **Принять** rewrites the post in the channel's style and publishes it at once; the same message shows `⏳` while it is written, then `✅ Размещено №N` with a link. **Отклонить** turns it into `❌ Отклонено №N` with optional reason buttons. If writing or publishing fails, the message says why and offers **🔁 Ещё раз**. A post nobody decided on within `proposalTtlHours` moves to the filtered list, and its message says so.
+- A hand-forwarded post is answered with the same two buttons instead of being drafted at once.
+- The old flow (original, then the draft with **Разместить**, **Другой вариант** and **Править**) is still there: turn on `editorial.reviewDrafts` (*Настройки → Проверять текст ИИ перед публикацией*). Proposals still waiting for review when it is off become single messages with the two buttons; the original, the preview and the buttons of the old proposal are deleted.
+- The admin page has **Принять** and **Отклонить** for stories waiting for a decision. `/queue`, `/status`, `/help`, `bb newsdesk queue` and `bb newsdesk publish` follow the chosen mode; in the standalone script `publish` writes and publishes the post in the same run.
+
+### Added
+
+- Posts keep their formatting from the web preview (stored as Bot API HTML) to show the original as it is.
+- A post's single picture known only from the web preview is uploaded with its message; Telegram often cannot fetch it by address.
+
+### Fixed
+
+- A message that should change while Telegram is out of reach (`⏳`, `⚠️`, `✅`, `❌`, `⌛`) changes as soon as Telegram answers again, so it never stays on `⏳`. A chat that blocked the bot no longer holds up the others.
+- A publication cut off by a stop is not sent again by itself: the message says so and asks to check the channel before **🔁 Ещё раз**.
+- A post forwarded by hand that already has a message replaces it instead of adding a second one; an accepted one is not offered again.
+- Expiry never overrules **Принять**, and a story accepted but not out after `proposalTtlHours` says so on its message.
+
 ## [1.2.2] - 2026-12-02
 
 ### Added
@@ -75,7 +97,8 @@ First public release. The repository was briefly published as `AiXenix-Telegram-
 - Clean start (reset) from the admin page, `bb newsdesk reset --yes` and `newsdesk reset --yes`.
 - Tests: unit tests, an end-to-end scenario with a strict fake Telegram, and a live scenario script.
 
-[Unreleased]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.2.2...HEAD
+[Unreleased]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/compare/v1.1.0...v1.2.0

@@ -3,8 +3,9 @@
 **English** · [Русский](#русский)
 
 The news desk as one Node.js file. It watches public Telegram channels, drops
-repeats of news you already have, drafts posts in your channel's voice and
-publishes them after you press **Publish** in your bot. Full documentation:
+repeats of news you already have, sends you each new post as it is with
+**Accept** and **Reject**, and on **Accept** rewrites it in your channel's voice
+and publishes it. Full documentation:
 <https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI>.
 
 ## What is here
@@ -67,8 +68,9 @@ Only one copy of the service may run with a given bot token.
 ## Русский
 
 ИИ-редакция одним файлом для Node.js. Следит за открытыми Telegram-каналами,
-не предлагает повторно то, что у вас уже было, пишет посты в стиле вашего канала
-и публикует их после того, как вы нажмёте **«Разместить»** в боте. Полная
+не предлагает повторно то, что у вас уже было, присылает каждый новый пост как есть
+с кнопками **«Принять»** и **«Отклонить»**, а после «Принять» переписывает его
+в стиле вашего канала и публикует. Полная
 документация: <https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/blob/main/README.ru.md>.
 
 ### Что здесь лежит

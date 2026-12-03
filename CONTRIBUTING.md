@@ -30,7 +30,9 @@ place of the real one, so nothing reaches your real bot or channel.
    separate bb profile (for the plugin): `telegram.apiBase` =
    `http://127.0.0.1:8089`, any token in the right format such as
    `123456:TEST`, `telegram.channel` = `@test_channel`, real public source
-   channels and a working `llm` section. Start the copy.
+   channels, a working `llm` section and `editorial.reviewDrafts` = `true`
+   (the scenario checks the draft-review flow; the default one-card flow is
+   covered by `tests/simple-mode*.test.mjs`). Start the copy.
 3. Take the pairing code from `status` (or the Status tab) and run
    `node tests/e2e/live-scenario.mjs --mock http://127.0.0.1:8089 --code <code> --label standalone`.
    Add `--footer @YourFooter` if the copy has a footer.
@@ -67,8 +69,10 @@ the bot sent. Exit code 0 means every step passed.
 2. Направьте на неё тестовую копию — с отдельным конфигом (скрипт) или в
    отдельном профиле bb (плагин): `telegram.apiBase` = `http://127.0.0.1:8089`,
    любой токен правильного вида, например `123456:TEST`, `telegram.channel` =
-   `@test_channel`, настоящие открытые каналы-источники и рабочий раздел `llm`.
-   Запустите копию.
+   `@test_channel`, настоящие открытые каналы-источники, рабочий раздел `llm`
+   и `editorial.reviewDrafts` = `true` (сценарий проверяет режим проверки
+   черновиков; обычный режим с одной карточкой проверяют
+   `tests/simple-mode*.test.mjs`). Запустите копию.
 3. Возьмите код привязки из `status` (или вкладки «Состояние») и выполните
    `node tests/e2e/live-scenario.mjs --mock http://127.0.0.1:8089 --code <код> --label standalone`.
    Если у копии есть подпись, добавьте `--footer @ВашаПодпись`.

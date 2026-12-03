@@ -3,6 +3,10 @@
 // which) whose bot talks to the local stand-in for the Bot API. Channels are
 // read from the real t.me and the real model writes the drafts.
 //
+// It checks the draft-review flow: the service must run with
+// "editorial": { "reviewDrafts": true } (the default since 1.3.0 is false,
+// one card with Принять/Отклонить, covered by tests/simple-mode*.test.mjs).
+//
 //   node live-scenario.mjs --mock http://127.0.0.1:8089 --code 123456 --label standalone [--footer @MyChannel]
 //
 // Exit code 0 when every step passed.
@@ -73,12 +77,17 @@ await step("привязка владельца по коду", async () => {
   await until(newOwnerMessage(/теперь я работаю с вами/u, 0), "подтверждение привязки");
 });
 
-await step("команда /status", async () => {
+const reviewMode = await step("команда /status", async () => {
   const from = await mark();
   await say({ text: "/status" });
   const reply = await until(newOwnerMessage(/^Состояние/u, from), "ответ на /status");
+  // Only with draft review does /status count stories waiting for their draft.
+  if (!/ждут черновика/u.test(reply.visible)) {
+    throw new Error('сценарий проверяет режим проверки черновиков: задайте "editorial": { "reviewDrafts": true } и перезапустите копию');
+  }
   return reply.visible.split("\n")[1];
 });
+if (!reviewMode) process.exit(1);
 
 await step("команда /sources", async () => {
   const from = await mark();

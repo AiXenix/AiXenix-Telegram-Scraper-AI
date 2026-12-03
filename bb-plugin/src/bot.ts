@@ -4,9 +4,9 @@ import { randomBytes } from "node:crypto";
 import type { Config } from "./config.ts";
 import type { StoryRow } from "./db.ts";
 import { EngineError, MANUAL_REASON, REJECT_REASONS, type Engine } from "./engine.ts";
-import type { StoredMedia } from "./pipeline.ts";
+import { parseMedia, usableMedia, type StoredMedia } from "./pipeline.ts";
 import { errorMessage } from "./platform.ts";
-import { MediaError, sendPost } from "./publisher.ts";
+import { MediaError, downloadPhoto, sendPost } from "./publisher.ts";
 import type {
   InlineKeyboard,
   TelegramApi,
@@ -15,8 +15,9 @@ import type {
   TgMessageEntity,
   TgUpdate,
 } from "./telegram.ts";
+import { TelegramError } from "./telegram.ts";
 import { entitiesToPlain, messageMedia, messageText } from "./tgcontent.ts";
-import { escapeHtml, fingerprint, htmlToPlain, truncate } from "./text.ts";
+import { escapeHtml, fingerprint, htmlToPlain, sanitizeTelegramHtml, truncate, visibleLength } from "./text.ts";
 
 const ENTITY_TAGS: Record<string, string> = {
   bold: "b",
@@ -61,12 +62,23 @@ export function entitiesToHtml(text: string, entities: TgMessageEntity[]): strin
 
 export { entitiesToPlain };
 
-const HELP = [
-  "<b>Что я умею</b>",
-  "Сам слежу за каналами из списка. Как только появляется новость, сразу присылаю её оригинал, а следом, ответом на него, — готовый пост с кнопками «Разместить» и «Отказать». Неинтересное можно отклонить сразу, не дожидаясь поста.",
-  "",
-  "Перешлите мне любой пост — подготовлю его вне очереди.",
-  "",
+/** What the bot does, as it answers /start and /help; the first lines depend on whether drafts are reviewed. */
+function help(reviewDrafts: boolean): string {
+  const flow = reviewDrafts
+    ? [
+        "Сам слежу за каналами из списка. Как только появляется новость, сразу присылаю её оригинал, а следом, ответом на него, — готовый пост с кнопками «Разместить» и «Отказать». Неинтересное можно отклонить сразу, не дожидаясь поста.",
+        "",
+        "Перешлите мне любой пост — подготовлю его вне очереди.",
+      ]
+    : [
+        "Сам слежу за каналами из списка. Как только появляется новость, присылаю сам пост из канала, как он есть, с кнопками «Принять» и «Отклонить». «Принять» — перепишу его в стиле канала и сразу опубликую. Это же сообщение потом покажет итог.",
+        "",
+        "Перешлите мне любой пост — отвечу на него теми же кнопками.",
+      ];
+  return ["<b>Что я умею</b>", ...flow, "", ...HELP_COMMANDS].join("\n");
+}
+
+const HELP_COMMANDS = [
   "/status — как идут дела",
   "/sources — список каналов",
   "/add @канал — добавить канал",
@@ -75,7 +87,7 @@ const HELP = [
   "/queue — что ждёт решения",
   "/collect — проверить каналы сейчас",
   "/cancel — выйти из правки текста",
-].join("\n");
+];
 
 /**
  * Every button carries the tag of the service copy that sent it. If two
@@ -99,6 +111,47 @@ function mainKeyboard(storyId: number, tag: string): InlineKeyboard {
 function sourceKeyboard(storyId: number, tag: string): InlineKeyboard {
   return [[{ text: "❌ Отказать", callback_data: `r:${storyId}@${tag}` }]];
 }
+
+/** Under the original post when drafts are not reviewed: the only two decisions. */
+function decisionKeyboard(storyId: number, tag: string, retry = false): InlineKeyboard {
+  return [
+    [
+      { text: retry ? "🔁 Ещё раз" : "✅ Принять", callback_data: `ok:${storyId}@${tag}` },
+      { text: "❌ Отклонить", callback_data: `r:${storyId}@${tag}` },
+    ],
+  ];
+}
+
+/**
+ * Telegram answered and will answer the same again: the message is gone, too
+ * old, unchanged (400) or the chat no longer takes messages from the bot
+ * (403). Anything else (no connection, 5xx, flood) is worth another try.
+ */
+function isFinalRefusal(cause: unknown): boolean {
+  return cause instanceof TelegramError && (cause.code === 400 || cause.code === 403);
+}
+
+/** A card edit Telegram could not take, made again later. */
+interface PendingEdit {
+  chatId: number;
+  messageId: number;
+  html: string;
+  keyboard: InlineKeyboard | null;
+}
+
+/** The links stored with a post (a JSON array), or none if it cannot be read. */
+function linksOf(json: string | null): string[] {
+  try {
+    const value: unknown = JSON.parse(json ?? "[]");
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** A caption under a photo or video holds this much; a text message 4096. */
+const CARD_CAPTION_LIMIT = 1024;
+const CARD_TEXT_LIMIT = 4096;
 
 /** Room for the original's text in a message of 4096 characters, after the header and the last line. */
 const SOURCE_TEXT_LIMIT = 3500;
@@ -326,6 +379,10 @@ export class BotController {
    * preview with the picture. The draft comes later as a reply to this message.
    */
   async sendSourceCard(api: TelegramApi, ownerChatId: number, story: StoryRow, signal: AbortSignal): Promise<void> {
+    if (!(await this.engine.config()).editorial.reviewDrafts) {
+      await this.sendOriginalCard(api, ownerChatId, story, signal);
+      return;
+    }
     const posts = this.engine.store.postsOfStory(story.id);
     const first = posts[0];
     const lines: string[] = [];
@@ -350,7 +407,220 @@ export class BotController {
     if (!this.engine.store.claimSourceCard(story.id, ownerChatId, card.message_id)) {
       // Decided while the message was on its way: take it back.
       await api.deleteMessages(ownerChatId, [card.message_id]).catch(() => undefined);
+      return;
     }
+    const current = this.engine.store.getStory(story.id);
+    if (current?.approved === 1) await this.showWorking(current);
+  }
+
+  /**
+   * Without draft review, the bot's answer to hand-sent material is the
+   * story's card, with the two decisions on it. The card is reserved (id 0)
+   * while the answer is on its way, so the usual delivery does not send a
+   * second one; if the answer fails, the reservation is freed and the usual
+   * delivery sends the card instead.
+   */
+  private async answerWithCard(
+    storyId: number,
+    chatId: number | undefined,
+    html: string,
+    reply: (html: string, keyboard?: InlineKeyboard) => Promise<unknown>,
+  ): Promise<void> {
+    if (chatId !== undefined) this.engine.store.setSourceCard(storyId, chatId, 0);
+    let sent: TgMessage | undefined;
+    try {
+      sent = (await reply(html, decisionKeyboard(storyId, this.tag()))) as TgMessage | undefined;
+    } finally {
+      if (chatId !== undefined) {
+        if (sent?.message_id !== undefined) this.engine.store.setSourceCard(storyId, chatId, sent.message_id);
+        else this.engine.store.updateStory(storyId, { source_chat_id: null, source_message_id: null });
+      }
+    }
+  }
+
+  /**
+   * The source post as it is in its channel, with Принять and Отклонить in
+   * the same message: its own text and formatting, and its photo or video
+   * when there is one and the text fits a caption, else its text with a
+   * preview of the post. This one message later shows the outcome.
+   */
+  private async sendOriginalCard(api: TelegramApi, ownerChatId: number, story: StoryRow, signal: AbortSignal): Promise<void> {
+    const posts = this.engine.store.postsOfStory(story.id);
+    const first = posts[0];
+    const source =
+      first === undefined || first.source_handle === "manual"
+        ? `№${story.id}`
+        : `${first.url === "" ? escapeHtml(`@${first.source_handle}`) : `<a href="${escapeHtml(first.url)}">@${escapeHtml(first.source_handle)}</a>`} · №${story.id}`;
+    const footer = `\n\n${source}`;
+    const plain = (first?.text ?? story.summary).trim();
+    const formatted = first?.html !== null && first?.html !== undefined && first.html.trim() !== "" ? sanitizeTelegramHtml(first.html) : escapeHtml(plain);
+    const fits = (limit: number) => visibleLength(formatted) + visibleLength(footer) <= limit;
+    const keyboard = decisionKeyboard(story.id, this.tag());
+    const media = first === undefined ? [] : usableMedia(first);
+    const single = media.length === 1 ? (media[0] as StoredMedia) : null;
+    // Only a refusal by Telegram itself (400) changes the form of the card. A lost connection, a
+    // timeout or a stop is thrown, so the same card is tried again later and never sent twice.
+    const refused = (cause: unknown) => !signal.aborted && cause instanceof TelegramError && cause.code === 400;
+    let card: TgMessage | null = null;
+    if (single !== null && fits(CARD_CAPTION_LIMIT) && (single.fileId !== undefined || single.kind === "photo")) {
+      const kind = single.kind === "photo" || single.kind === "video" || single.kind === "animation" || single.kind === "document" ? single.kind : "photo";
+      const method = { photo: "sendPhoto", video: "sendVideo", animation: "sendAnimation", document: "sendDocument" }[kind];
+      const params = { chat_id: ownerChatId, caption: `${formatted}${footer}`, parse_mode: "HTML", reply_markup: { inline_keyboard: keyboard } };
+      try {
+        if (single.fileId !== undefined) {
+          card = await api.call<TgMessage>(method, { ...params, [kind]: single.fileId }, { signal });
+        } else if (single.url !== null) {
+          // A picture known only by its web-preview address: Telegram often cannot fetch it, so it is uploaded.
+          const data = await downloadPhoto(this.engine.platform.fetch, single.url, signal);
+          card = await api.upload<TgMessage>("sendPhoto", { ...params, photo: "attach://card" }, [{ field: "card", filename: "photo.jpg", contentType: "image/jpeg", data }], { signal });
+        }
+      } catch (cause) {
+        if (!(cause instanceof MediaError) && !refused(cause)) throw cause;
+        this.engine.log("warn", "bot", `№${story.id}: картинка для карточки не прошла (${errorMessage(cause)}), шлю текстом`, story.id);
+      }
+    }
+    if (card === null) {
+      // A post with pictures that did not fit under its text shows them in the preview of the post itself;
+      // a text post shows the preview of its own first link, never of the source link at the bottom.
+      const hasMedia = first !== undefined && (media.length > 0 || parseMedia(first.media_json).length > 0);
+      const ownLink = first === undefined ? undefined : linksOf(first.links_json).find((link) => /^https?:\/\//iu.test(link));
+      const preview = hasMedia && first.url !== "" ? { previewUrl: first.url } : ownLink !== undefined ? { previewUrl: ownLink } : { disablePreview: true };
+      const body = fits(CARD_TEXT_LIMIT) ? formatted : escapeHtml(truncate(plain, CARD_TEXT_LIMIT - 200));
+      try {
+        card = await api.sendText(ownerChatId, `${body}${footer}`, { keyboard, ...preview }, { signal });
+      } catch (cause) {
+        if (!refused(cause)) throw cause;
+        // Telegram could not take the formatting or the preview: the same text, plain.
+        this.engine.log("warn", "bot", `№${story.id}: Telegram не принял карточку (${errorMessage(cause)}), шлю без оформления`, story.id);
+        card = await api.sendText(ownerChatId, `${escapeHtml(truncate(plain, CARD_TEXT_LIMIT - 200))}\n\n${escapeHtml(first === undefined || first.source_handle === "manual" ? "" : `@${first.source_handle} · `)}№${story.id}`, { keyboard, disablePreview: true }, { signal });
+      }
+    }
+    if (!this.engine.store.claimSourceCard(story.id, ownerChatId, card.message_id)) {
+      await api.deleteMessages(ownerChatId, [card.message_id]).catch(() => undefined);
+      return;
+    }
+    // Accepted elsewhere (admin page, console) before or while the card went out: it shows the work, not the buttons.
+    const current = this.engine.store.getStory(story.id);
+    if (current?.approved === 1) await this.showWorking(current);
+    // A publication that failed or was cut off keeps saying so (and offers "Ещё раз") on a card sent again.
+    else if (current?.status === "proposed" && current.last_error !== null) await this.showProblem(current, current.last_error.replace(/^Не опубликовано:\s*/u, ""));
+  }
+
+  /** Edits a card in place: its text, or its caption when it is a photo or video. */
+  private async editNow(api: TelegramApi, chatId: number, messageId: number, html: string, keyboard: InlineKeyboard | null): Promise<void> {
+    try {
+      await api.editText(chatId, messageId, html, keyboard);
+    } catch (cause) {
+      if (!/there is no text in the message/iu.test(errorMessage(cause))) throw cause;
+      await api.call("editMessageCaption", {
+        chat_id: chatId,
+        message_id: messageId,
+        caption: html,
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: keyboard ?? [] },
+      });
+    }
+  }
+
+  /**
+   * Edits a card and makes sure the edit lands: when Telegram cannot be
+   * reached, the edit is remembered and made again by the usual delivery
+   * (replayEdits), so a card never stays on "⏳" or with stale buttons. Only
+   * the latest edit of a message is kept; a refusal (gone, too old, not
+   * modified) counts as done.
+   */
+  private async editCardMessage(api: TelegramApi, chatId: number, messageId: number, html: string, keyboard: InlineKeyboard | null): Promise<void> {
+    const key = `${chatId}:${messageId}`;
+    const edit: PendingEdit = { chatId, messageId, html, keyboard };
+    // Written down before it is sent and crossed out only if no newer edit of the message came meanwhile:
+    // edits come from the bot, the pipeline and the maintenance loop at once.
+    this.setRedo(key, edit);
+    try {
+      await this.editNow(api, chatId, messageId, html, keyboard);
+      this.clearRedo(key, edit);
+    } catch (cause) {
+      if (isFinalRefusal(cause)) this.clearRedo(key, edit);
+      throw cause;
+    }
+  }
+
+  /** Crosses out a pending edit if it is still this one. */
+  private clearRedo(key: string, edit: PendingEdit): void {
+    const pending = this.engine.store.getState<Record<string, PendingEdit>>("card_redo") ?? {};
+    if (pending[key] !== undefined && JSON.stringify(pending[key]) === JSON.stringify(edit)) this.setRedo(key, null);
+  }
+
+  private setRedo(key: string, edit: PendingEdit | null): void {
+    const pending = this.engine.store.getState<Record<string, PendingEdit>>("card_redo") ?? {};
+    if (edit === null && pending[key] === undefined) return;
+    if (edit === null) delete pending[key];
+    else pending[key] = edit;
+    // A bound against a flood of edits while Telegram is away: the oldest go first.
+    const keys = Object.keys(pending);
+    for (const old of keys.slice(0, Math.max(0, keys.length - 200))) delete pending[old];
+    this.engine.store.setState("card_redo", pending);
+  }
+
+  /** How many card edits wait for Telegram. */
+  pendingEdits(): number {
+    return Object.keys(this.engine.store.getState<Record<string, PendingEdit>>("card_redo") ?? {}).length;
+  }
+
+  /** Makes the card edits Telegram could not take earlier. False if it still cannot be reached. */
+  async replayEdits(api: TelegramApi): Promise<boolean> {
+    const keys = Object.keys(this.engine.store.getState<Record<string, PendingEdit>>("card_redo") ?? {});
+    for (const key of keys) {
+      // Read again: a newer edit of the same message may have landed meanwhile.
+      const edit = (this.engine.store.getState<Record<string, PendingEdit>>("card_redo") ?? {})[key];
+      if (edit === undefined) continue;
+      try {
+        await this.editCardMessage(api, edit.chatId, edit.messageId, edit.html, edit.keyboard);
+      } catch (cause) {
+        if (!isFinalRefusal(cause)) return false;
+      }
+    }
+    return true;
+  }
+
+  /** The message that stands for the story now: its card, or the proposal's message with buttons. */
+  private cardTarget(story: StoryRow): { chatId: number; messageId: number } | null {
+    return this.sourceCard(story) ?? this.controlMessageId(story);
+  }
+
+  /** After Принять: the card says the post is being written and published. */
+  async showWorking(story: StoryRow): Promise<void> {
+    const target = this.cardTarget(story);
+    const api = this.engine.api(await this.engine.config());
+    if (target === null || api === null) return;
+    await this.editCardMessage(api, target.chatId, target.messageId, `⏳ №${story.id}: пишу пост в стиле канала и публикую…\n«${this.opening(story)}»`, null).catch(() => undefined);
+  }
+
+  /**
+   * Something went wrong: the card says what and offers to try again.
+   * "Ещё раз" accepts the story (writes and publishes); with redraft it only
+   * brings the story back to have its draft written for review.
+   */
+  async showProblem(story: StoryRow, problem: string, redraft = false): Promise<void> {
+    const target = this.cardTarget(story);
+    const api = this.engine.api(await this.engine.config());
+    if (target === null || api === null) return;
+    const [html, keyboard] = this.problemCard(story, problem, redraft);
+    await this.editCardMessage(api, target.chatId, target.messageId, html, keyboard).catch(() => undefined);
+  }
+
+  private problemCard(story: StoryRow, problem: string, redraft: boolean): [string, InlineKeyboard] {
+    const keyboard: InlineKeyboard = redraft
+      ? [[{ text: "🔁 Ещё раз", callback_data: `rs:${story.id}@${this.tag()}` }, { text: "❌ Отклонить", callback_data: `r:${story.id}@${this.tag()}` }]]
+      : decisionKeyboard(story.id, this.tag(), true);
+    return [`⚠️ №${story.id}: ${escapeHtml(problem)}\n«${this.opening(story)}»`, keyboard];
+  }
+
+  /** Writes the ⚠️ edit down at once, to be made by the next delivery: for when the service is stopping. */
+  rememberProblem(story: StoryRow, problem: string): void {
+    const target = this.cardTarget(story);
+    if (target === null) return;
+    const [html, keyboard] = this.problemCard(story, problem, false);
+    this.setRedo(`${target.chatId}:${target.messageId}`, { chatId: target.chatId, messageId: target.messageId, html, keyboard });
   }
 
   /** Sends the preview (exactly what the channel will get) and the message with buttons under it. */
@@ -388,7 +658,7 @@ export class BotController {
     try {
       const api = this.engine.api(await this.engine.config());
       if (api === null) return;
-      await api.editText(target.chatId, target.messageId, html, keyboard);
+      await this.editCardMessage(api, target.chatId, target.messageId, html, keyboard);
     } catch {
       // The message may be gone or unchanged; the decision itself is already saved.
     }
@@ -416,6 +686,37 @@ export class BotController {
     return removed;
   }
 
+  /**
+   * For a change of mode: deletes every message of a waiting story, or, for
+   * messages too old to delete, takes their buttons away. Returns false when
+   * Telegram could not be reached, so the story keeps its message ids and is
+   * tried again; a refusal (already gone, too old, nothing to change) counts as done.
+   */
+  async takeAway(api: TelegramApi, story: StoryRow): Promise<boolean> {
+    const groups: { chatId: number; ids: number[] }[] = [];
+    const ids = this.proposalIds(story);
+    if (story.proposal_chat_id !== null && ids.length > 0) groups.push({ chatId: story.proposal_chat_id, ids });
+    const card = this.sourceCard(story);
+    if (card !== null) groups.push({ chatId: card.chatId, ids: [card.messageId] });
+    for (const group of groups) {
+      try {
+        await api.deleteMessages(group.chatId, group.ids);
+      } catch (cause) {
+        if (!isFinalRefusal(cause)) return false;
+        for (const messageId of group.ids) {
+          try {
+            await api.call("editMessageReplyMarkup", { chat_id: group.chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } });
+          } catch (inner) {
+            if (!isFinalRefusal(inner)) return false;
+          }
+        }
+      }
+      // These messages are gone or inert now: an edit still waiting for them must not bring buttons back.
+      for (const messageId of group.ids) this.setRedo(`${group.chatId}:${messageId}`, null);
+    }
+    return true;
+  }
+
   /** Marks an outdated proposal so its buttons cannot be pressed by mistake. */
   retireProposal(story: StoryRow, label: string): Promise<void> {
     return this.editControl(story, `<b>№${story.id}</b> · ${escapeHtml(label)}`, null);
@@ -430,7 +731,8 @@ export class BotController {
 
   /** The first words of the post, for the one-line outcome message. */
   private opening(story: StoryRow): string {
-    const text = story.draft_html === null ? story.title : htmlToPlain(story.draft_html);
+    const original = this.engine.store.postsOfStory(story.id)[0]?.text ?? "";
+    const text = story.draft_html !== null ? htmlToPlain(story.draft_html) : original.trim() !== "" ? original : story.title;
     const line = text.replace(/\s+/gu, " ").trim();
     return escapeHtml(truncate(line, 90));
   }
@@ -453,7 +755,7 @@ export class BotController {
       if (card === null || api === null) return;
       // Only the original is in the chat: it becomes the outcome line, and from now on counts as one.
       try {
-        await api.editText(card.chatId, card.messageId, html, keyboard);
+        await this.editCardMessage(api, card.chatId, card.messageId, html, keyboard);
       } catch {
         // Unchanged or gone; the decision itself is saved.
       }
@@ -560,6 +862,11 @@ export class BotController {
           await answer("Отклонено");
           return;
         }
+        case "ok": {
+          await this.engine.approve(storyId);
+          await answer("Пишу пост и публикую");
+          return;
+        }
         case "rr": {
           const reason = REJECT_REASONS[Number.parseInt(rawExtra ?? "", 10)];
           if (reason !== undefined) {
@@ -638,13 +945,13 @@ export class BotController {
       if (owner === null) {
         if (code !== "" && code === this.engine.pairingCode()) {
           await this.engine.pairOwner(chatId);
-          await reply(`Готово, теперь я работаю с вами.\n\n${HELP}`);
+          await reply(`Готово, теперь я работаю с вами.\n\n${help(config.editorial.reviewDrafts)}`);
         } else {
           await reply("Этот бот ещё не привязан к владельцу. Отправьте /start и код из админки или из окна программы, например: /start 123456");
         }
         return;
       }
-      if (chatId === owner) await reply(HELP);
+      if (chatId === owner) await reply(help(config.editorial.reviewDrafts));
       else await reply("Этот бот работает только со своим владельцем.");
       return;
     }
@@ -736,7 +1043,7 @@ export class BotController {
     try {
       switch (command) {
         case "/help":
-          await reply(HELP);
+          await reply(help((await this.engine.config()).editorial.reviewDrafts));
           return;
         case "/cancel":
           this.editMode = null;
@@ -749,7 +1056,9 @@ export class BotController {
             `<b>Состояние</b>`,
             `Источников: ${overview.sources.enabled} из ${overview.sources.total}${overview.sources.failing > 0 ? `, не читается: ${overview.sources.failing}` : ""}`,
             `Последний сбор: ${overview.collector.lastRunAt === null ? "ещё не было" : new Date(overview.collector.lastRunAt).toLocaleString("ru-RU")}`,
-            `Ждут разбора: ${overview.newPosts}, ждут черновика: ${counts.candidate ?? 0}, ждут решения: ${counts.proposed ?? 0}`,
+            (await this.engine.config()).editorial.reviewDrafts
+              ? `Ждут разбора: ${overview.newPosts}, ждут черновика: ${counts.candidate ?? 0}, ждут решения: ${counts.proposed ?? 0}`
+              : `Ждут разбора: ${overview.newPosts}, ждут решения: ${(counts.candidate ?? 0) + (counts.proposed ?? 0)}`,
             `Опубликовано: ${counts.published ?? 0}, отклонено: ${counts.rejected ?? 0}, отсеяно: ${counts.filtered ?? 0}${(counts.failed ?? 0) > 0 ? `, не удалось подготовить: ${counts.failed}` : ""}`,
           ];
           for (const problem of overview.problems) lines.push(`⚠️ ${escapeHtml(problem)}`);
@@ -807,6 +1116,37 @@ export class BotController {
           await reply("Проверяю каналы. Если появится что-то стоящее, пришлю.");
           return;
         case "/queue": {
+          const config = await this.engine.config();
+          if (!config.editorial.reviewDrafts) {
+            // Each waiting story is its post with Принять/Отклонить: take the old message away and send it again at the bottom.
+            const waiting = this.engine.store
+              .listStories({ statuses: ["candidate", "proposed"], limit: 20, offset: 0 })
+              .filter((story) => story.approved === 0 && story.source_message_id !== 0 && story.proposal_message_ids === null);
+            if (waiting.length === 0) {
+              await reply("Сейчас ничего не ждёт решения.");
+              return;
+            }
+            const api = this.engine.api(config);
+            let kept = 0;
+            for (const listed of waiting) {
+              // Read again: a card may have been sent or a decision made meanwhile. One with no card yet is sent anyway.
+              const story = this.engine.store.getStory(listed.id);
+              if (story === undefined || story.approved !== 0 || story.source_message_id === null || story.source_message_id <= 0) continue;
+              if (story.status !== "candidate" && story.status !== "proposed") continue;
+              if (api === null || !(await this.takeAway(api, story))) {
+                kept += 1;
+                continue;
+              }
+              this.engine.store.forgetCard(story.id, story.source_message_id);
+            }
+            this.engine.kickPipeline();
+            await reply(
+              kept === 0
+                ? `Ждут решения: ${waiting.length}. Присылаю ещё раз.`
+                : `Ждут решения: ${waiting.length}. Telegram не дал убрать карточки (${kept}), они остаются выше в чате; повторите /queue позже.`,
+            );
+            return;
+          }
           const waiting = this.engine.listStories({ statuses: ["proposed"], limit: 20 });
           if (waiting.length === 0) {
             await reply("Сейчас ничего не ждёт решения.");
@@ -909,8 +1249,24 @@ export class BotController {
       media,
       fingerprint: fingerprint(text),
     });
+    const simple = !(await this.engine.config()).editorial.reviewDrafts;
+    const chatId = messages[0]?.chat.id;
     if (result.kind === "known") {
       const story = result.story;
+      if (simple && (story.status === "proposed" || story.status === "publishing")) {
+        if (story.approved === 1 || story.status === "publishing") {
+          await reply(`№${story.id} уже принят: пишу пост и публикую.`);
+          return story.id;
+        }
+        // Waiting for the decision: its old messages go, and this answer becomes its card.
+        const api = this.engine.api(await this.engine.config());
+        if (api === null || !(await this.takeAway(api, story)) || !this.engine.store.forgetMessages(story.id)) {
+          await reply(`№${story.id} уже ждёт решения, его сообщение выше в чате.`);
+          return story.id;
+        }
+        await this.answerWithCard(story.id, chatId, `№${story.id}: «${escapeHtml(truncate(text.replace(/\s+/gu, " ").trim(), 90))}»\nЭто уже ждёт решения. Опубликовать в канал?`, reply);
+        return story.id;
+      }
       if (story.status === "published" || story.status === "own") {
         await reply(`Похоже, это уже есть на канале${story.published_url === null ? "" : `: ${escapeHtml(story.published_url)}`}\n«${escapeHtml(truncate(story.title, 120))}»`);
       } else if (story.status === "rejected") {
@@ -928,6 +1284,25 @@ export class BotController {
       result.similar === null
         ? ""
         : `\nПохожее уже было на канале: «${escapeHtml(truncate(result.similar.title, 100))}»${result.similar.published_url === null ? "" : ` ${escapeHtml(result.similar.published_url)}`}`;
+    if (simple) {
+      const current = this.engine.store.getStory(result.storyId);
+      if (current?.approved === 1) {
+        // Already accepted and on its way: no second card.
+        await reply(`№${result.storyId} уже принят: пишу пост и публикую.`);
+        return result.storyId;
+      }
+      if (current !== undefined && current.source_message_id !== null && current.source_message_id > 0) {
+        // It already has a card further up: that one goes, and this answer takes its place.
+        const api = this.engine.api(await this.engine.config());
+        if (api === null || !(await this.takeAway(api, current))) {
+          await reply(`№${current.id} уже ждёт решения, его карточка выше в чате.`);
+          return current.id;
+        }
+        this.engine.store.forgetCard(current.id, current.source_message_id);
+      }
+      await this.answerWithCard(result.storyId, chatId, `№${result.storyId}: «${escapeHtml(truncate(text.replace(/\s+/gu, " ").trim(), 90))}»${warning}\nОпубликовать в канал?`, reply);
+      return result.storyId;
+    }
     await reply(`Принял, готовлю пост №${result.storyId}.${warning}`);
     return result.storyId;
   }

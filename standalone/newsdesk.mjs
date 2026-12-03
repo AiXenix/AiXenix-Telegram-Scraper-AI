@@ -1,4 +1,4 @@
-// AiXenix Telegram Scraper AI 1.2.2, standalone build. Generated from bb-plugin/; do not edit by hand.
+// AiXenix Telegram Scraper AI 1.3.0, standalone build. Generated from bb-plugin/; do not edit by hand.
 import { createRequire as __createRequire } from "node:module";
 const require = __createRequire(import.meta.url);
 var __create = Object.create;
@@ -87668,6 +87668,12 @@ var configSchema = external_exports.object({
      * fit channelProfile or scores below minScore.
      */
     proposeAll: external_exports.boolean(),
+    /**
+     * false (default): the bot shows the source post as it is, with Принять and Отклонить;
+     * Принять writes it in the channel's style and publishes it at once. true: the bot also
+     * sends the written draft for review (Разместить, Другой вариант, Править) before publishing.
+     */
+    reviewDrafts: external_exports.boolean(),
     /** Drop posts explicitly marked as advertising (#реклама, erid). */
     skipAds: external_exports.boolean(),
     /** With proposeAll off: stories scoring below this (0-100) go to the filtered list. */
@@ -87751,6 +87757,7 @@ var DEFAULT_CONFIG = {
     styleGuide: DEFAULT_STYLE_GUIDE,
     footer: "",
     proposeAll: true,
+    reviewDrafts: false,
     skipAds: true,
     minScore: 60,
     minTextLength: 15,
@@ -88216,7 +88223,9 @@ var MIGRATIONS = [
   `ALTER TABLE stories ADD COLUMN duplicate_of INTEGER`,
   `ALTER TABLE stories ADD COLUMN source_chat_id INTEGER`,
   `ALTER TABLE stories ADD COLUMN source_message_id INTEGER`,
-  `ALTER TABLE posts ADD COLUMN media_checked_at TEXT`
+  `ALTER TABLE posts ADD COLUMN media_checked_at TEXT`,
+  `ALTER TABLE posts ADD COLUMN html TEXT`,
+  `ALTER TABLE stories ADD COLUMN approved INTEGER NOT NULL DEFAULT 0`
 ];
 function migrate(db) {
   const row = db.prepare("PRAGMA user_version").get();
@@ -88309,9 +88318,9 @@ var Store = class {
   insertPost(post) {
     const info = this.db.prepare(
       `INSERT OR IGNORE INTO posts
-           (source_id, source_handle, msg_id, url, posted_at, text, media_json, links_json, fwd_from, fingerprint, created_at)
-         VALUES (@source_id, @source_handle, @msg_id, @url, @posted_at, @text, @media_json, @links_json, @fwd_from, @fingerprint, @created_at)`
-    ).run({ ...post, created_at: nowIso() });
+           (source_id, source_handle, msg_id, url, posted_at, text, html, media_json, links_json, fwd_from, fingerprint, created_at)
+         VALUES (@source_id, @source_handle, @msg_id, @url, @posted_at, @text, @html, @media_json, @links_json, @fwd_from, @fingerprint, @created_at)`
+    ).run({ ...post, html: post.html ?? null, created_at: nowIso() });
     return Number(info.changes) > 0;
   }
   getPost(id) {
@@ -88403,13 +88412,17 @@ var Store = class {
    * not been shown to the owner yet. A story drafted while Telegram was out of
    * reach still gets its original first, before its proposal goes out.
    */
-  unsentSourceCards() {
+  unsentSourceCards(includeManual = false) {
     return this.db.prepare(
       `SELECT * FROM stories
-         WHERE manual = 0 AND source_message_id IS NULL
+         WHERE (manual = 0 OR ?) AND source_message_id IS NULL
            AND (status = 'candidate' OR (status = 'proposed' AND proposal_message_ids IS NULL))
          ORDER BY id ASC LIMIT 20`
-    ).all();
+    ).all(includeManual ? 1 : 0);
+  }
+  /** Records the bot's answer to hand-sent material as the story's card (0 reserves it while the answer is on its way). */
+  setSourceCard(id, chatId, messageId) {
+    this.db.prepare(`UPDATE stories SET source_chat_id = ?, source_message_id = ?, updated_at = ? WHERE id = ?`).run(chatId, messageId, nowIso(), id);
   }
   /** New posts the web preview could not show at all, not yet read through the account. */
   postsNeedingTelegram(limit) {
@@ -88418,8 +88431,80 @@ var Store = class {
     ).all(limit);
   }
   /** Fills in a post's text read through Telegram (it was empty on the web preview). */
-  setPostText(postId, text3, linksJson, fingerprintValue) {
-    this.db.prepare(`UPDATE posts SET text = ?, links_json = ?, fingerprint = ? WHERE id = ?`).run(text3, linksJson, fingerprintValue, postId);
+  setPostText(postId, text3, linksJson, fingerprintValue, html3 = null) {
+    this.db.prepare(`UPDATE posts SET text = ?, html = ?, links_json = ?, fingerprint = ? WHERE id = ?`).run(text3, html3, linksJson, fingerprintValue, postId);
+  }
+  /** Stories the owner accepted that still need their post written, oldest decision first. */
+  approvedToDraft() {
+    return this.db.prepare(`SELECT * FROM stories WHERE status = 'candidate' AND approved = 1 ORDER BY updated_at ASC LIMIT 5`).all();
+  }
+  /** Accepted stories whose post is written and waits to go to the channel. */
+  approvedToPublish() {
+    return this.db.prepare(`SELECT * FROM stories WHERE status = 'proposed' AND approved = 1 ORDER BY updated_at ASC LIMIT 5`).all();
+  }
+  /**
+   * Stories waiting for Принять/Отклонить that nobody decided on before the
+   * cutoff: shown as a card, or never shown at all (Telegram refused the card,
+   * or the bot could not send while they waited).
+   */
+  staleCards(cutoffIso, limit) {
+    return this.db.prepare(`SELECT * FROM stories WHERE status = 'candidate' AND approved = 0 AND updated_at < ? ORDER BY updated_at ASC LIMIT ?`).all(cutoffIso, limit);
+  }
+  /**
+   * Undecided stories that have messages in the owner's chat (a card, or a
+   * proposal), or whose card Telegram refused (0; a hand-sent story's 0 is
+   * its answer still on the way and is left alone).
+   */
+  undecidedWithMessages() {
+    return this.db.prepare(
+      `SELECT * FROM stories
+         WHERE status IN ('candidate', 'proposed', 'failed') AND approved = 0
+           AND (source_message_id > 0 OR (source_message_id = 0 AND manual = 0) OR proposal_message_ids IS NOT NULL)
+         ORDER BY id ASC`
+    ).all();
+  }
+  /** Forgets a story's card if it is still this message; false if a newer card or a decision came meanwhile. */
+  forgetCard(id, messageId) {
+    const info = this.db.prepare(`UPDATE stories SET source_chat_id = NULL, source_message_id = NULL, updated_at = ? WHERE id = ? AND source_message_id IS ?`).run(nowIso(), id, messageId);
+    return Number(info.changes) > 0;
+  }
+  /**
+   * Takes back an acceptance that did not lead to a publication. Only while
+   * the story still waits for it (and, with a cutoff, had no news since):
+   * never for a story published, turned down or written a moment ago.
+   */
+  releaseApproved(id, statuses, cutoffIso = null) {
+    const marks = statuses.map(() => "?").join(", ");
+    const info = this.db.prepare(
+      `UPDATE stories SET approved = 0, updated_at = ? WHERE id = ? AND approved = 1 AND status IN (${marks}) AND (? IS NULL OR updated_at < ?)`
+    ).run(nowIso(), id, ...statuses, cutoffIso, cutoffIso);
+    return Number(info.changes) > 0;
+  }
+  /** Stories left "publishing" by a stop that gave the service no chance to clean up. */
+  stuckPublishing(cutoffIso) {
+    return this.db.prepare(`SELECT * FROM stories WHERE status = 'publishing' AND updated_at < ? ORDER BY id ASC LIMIT 50`).all(cutoffIso);
+  }
+  /** Forgets a waiting story's messages so it is sent again; false if it was decided or accepted meanwhile. */
+  forgetMessages(id) {
+    const info = this.db.prepare(
+      `UPDATE stories SET proposal_chat_id = NULL, proposal_message_ids = NULL, source_chat_id = NULL, source_message_id = NULL, updated_at = ?
+         WHERE id = ? AND status IN ('candidate', 'proposed', 'failed') AND approved = 0`
+    ).run(nowIso(), id);
+    return Number(info.changes) > 0;
+  }
+  /** Accepted stories that still have not gone out by the cutoff (the model kept failing, or the pipeline is off). */
+  staleApproved(cutoffIso, limit) {
+    return this.db.prepare(`SELECT * FROM stories WHERE status IN ('candidate', 'proposed') AND approved = 1 AND updated_at < ? ORDER BY updated_at ASC LIMIT ?`).all(cutoffIso, limit);
+  }
+  /** Marks a waiting story as accepted, unless it was decided or expired meanwhile. Returns false then. */
+  acceptStory(id) {
+    const info = this.db.prepare(`UPDATE stories SET approved = 1, last_error = NULL, updated_at = ? WHERE id = ? AND status IN ('candidate', 'proposed') AND approved = 0`).run(nowIso(), id);
+    return Number(info.changes) > 0;
+  }
+  /** Moves an undecided story to the filtered list; false if it was accepted or decided meanwhile. */
+  expireUndecided(id, from, reason) {
+    const info = this.db.prepare(`UPDATE stories SET status = 'filtered', reason = ?, updated_at = ? WHERE id = ? AND status = ? AND approved = 0`).run(reason, nowIso(), id, from);
+    return Number(info.changes) > 0;
   }
   /** Replaces a post's media with what the Telegram account delivered, or only marks that it was tried. */
   setPostMedia(postId, mediaJson) {
@@ -88447,7 +88532,7 @@ var Store = class {
   }
   /** Proposals that have waited longer than the cutoff, oldest first. */
   staleProposals(cutoffIso, limit) {
-    return this.db.prepare(`SELECT * FROM stories WHERE status = 'proposed' AND updated_at < ? ORDER BY updated_at ASC LIMIT ?`).all(cutoffIso, limit);
+    return this.db.prepare(`SELECT * FROM stories WHERE status = 'proposed' AND approved = 0 AND updated_at < ? ORDER BY updated_at ASC LIMIT ?`).all(cutoffIso, limit);
   }
   unsentProposals() {
     return this.db.prepare(`SELECT * FROM stories WHERE status = 'proposed' AND proposal_message_ids IS NULL ORDER BY id ASC LIMIT 10`).all();
@@ -88512,201 +88597,6 @@ import { randomInt } from "node:crypto";
 
 // src/bot.ts
 import { randomBytes as randomBytes2 } from "node:crypto";
-
-// src/platform.ts
-function sleep(ms, signal) {
-  return new Promise((resolve2) => {
-    if (signal.aborted) {
-      resolve2();
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve2();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve2();
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-function errorMessage(cause) {
-  return cause instanceof Error ? cause.message : String(cause);
-}
-
-// src/telegram.ts
-import { randomBytes } from "node:crypto";
-var TelegramError = class extends Error {
-  /** HTTP-like code from the Bot API: 400 bad request, 401 bad token, 403 no rights, 409 conflict, 429 flood. */
-  code;
-  retryAfter;
-  constructor(code, description, retryAfter = null) {
-    super(description);
-    this.name = "TelegramError";
-    this.code = code;
-    this.retryAfter = retryAfter;
-  }
-};
-function encodeMultipart(fields, files) {
-  const boundary = `----newsdesk${randomBytes(12).toString("hex")}`;
-  const chunks = [];
-  const text3 = (value) => chunks.push(new TextEncoder().encode(value));
-  for (const [name, value] of Object.entries(fields)) {
-    text3(`--${boundary}\r
-Content-Disposition: form-data; name="${name}"\r
-\r
-${value}\r
-`);
-  }
-  for (const file2 of files) {
-    const safeName = file2.filename.replace(/["\r\n]/gu, "_");
-    text3(
-      `--${boundary}\r
-Content-Disposition: form-data; name="${file2.field}"; filename="${safeName}"\r
-Content-Type: ${file2.contentType}\r
-\r
-`
-    );
-    chunks.push(file2.data);
-    text3("\r\n");
-  }
-  text3(`--${boundary}--\r
-`);
-  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-  const body = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { body, contentType: `multipart/form-data; boundary=${boundary}` };
-}
-var TelegramApi = class {
-  base;
-  httpFetch;
-  constructor(options) {
-    this.base = `${options.apiBase.replace(/\/+$/u, "")}/bot${options.token}`;
-    this.httpFetch = options.fetch;
-  }
-  async request(method, init, options) {
-    const timeout = AbortSignal.timeout(options.timeoutMs ?? 3e4);
-    const signal = options.signal === void 0 ? timeout : AbortSignal.any([options.signal, timeout]);
-    let response;
-    try {
-      response = await this.httpFetch(`${this.base}/${method}`, {
-        method: "POST",
-        headers: { "content-type": init.contentType },
-        body: init.body,
-        signal
-      });
-    } catch (cause) {
-      if (options.signal?.aborted === true) throw cause;
-      const reason = cause instanceof Error ? cause.name === "TimeoutError" ? "\u043D\u0435\u0442 \u043E\u0442\u0432\u0435\u0442\u0430" : cause.message : String(cause);
-      throw new TelegramError(0, `Telegram \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D (${method}): ${reason}`);
-    }
-    let envelope;
-    try {
-      envelope = await response.json();
-    } catch {
-      throw new TelegramError(response.status, `Telegram \u043E\u0442\u0432\u0435\u0442\u0438\u043B \u043D\u0435 JSON (${method}), \u043A\u043E\u0434 ${response.status}`);
-    }
-    if (!envelope.ok || envelope.result === void 0) {
-      throw new TelegramError(
-        envelope.error_code ?? response.status,
-        envelope.description ?? `\u041E\u0448\u0438\u0431\u043A\u0430 Telegram (${method})`,
-        envelope.parameters?.retry_after ?? null
-      );
-    }
-    return envelope.result;
-  }
-  /** One retry after a flood wait of up to 30 seconds; everything else is thrown to the caller. */
-  async withFloodRetry(run, options) {
-    try {
-      return await run();
-    } catch (cause) {
-      if (!(cause instanceof TelegramError) || cause.code !== 429 || cause.retryAfter === null || cause.retryAfter > 30) {
-        throw cause;
-      }
-      if (options.signal?.aborted === true) throw cause;
-      await new Promise((resolve2) => {
-        const timer = setTimeout(resolve2, ((cause.retryAfter ?? 1) + 1) * 1e3);
-        options.signal?.addEventListener(
-          "abort",
-          () => {
-            clearTimeout(timer);
-            resolve2();
-          },
-          { once: true }
-        );
-      });
-      return run();
-    }
-  }
-  call(method, params = {}, options = {}) {
-    return this.withFloodRetry(
-      () => this.request(method, { body: JSON.stringify(params), contentType: "application/json" }, options),
-      options
-    );
-  }
-  /** Multipart call. Non-string params are JSON-encoded, as the Bot API expects. */
-  upload(method, params, files, options = {}) {
-    const fields = {};
-    for (const [key, value] of Object.entries(params)) {
-      if (value === void 0 || value === null) continue;
-      fields[key] = typeof value === "string" ? value : JSON.stringify(value);
-    }
-    return this.withFloodRetry(
-      () => this.request(method, encodeMultipart(fields, files), { timeoutMs: 18e4, ...options }),
-      options
-    );
-  }
-  getMe(options) {
-    return this.call("getMe", {}, options);
-  }
-  getUpdates(offset, timeoutSec, options) {
-    return this.call(
-      "getUpdates",
-      { offset, timeout: timeoutSec, allowed_updates: ["message", "callback_query"] },
-      { ...options, timeoutMs: (timeoutSec + 15) * 1e3 }
-    );
-  }
-  sendText(chatId, html3, extra = {}, options) {
-    const preview = extra.disablePreview === true ? { link_preview_options: { is_disabled: true } } : extra.previewUrl === void 0 ? {} : { link_preview_options: { url: extra.previewUrl, prefer_large_media: true } };
-    return this.call(
-      "sendMessage",
-      {
-        chat_id: chatId,
-        text: html3,
-        parse_mode: "HTML",
-        ...preview,
-        ...extra.keyboard === void 0 ? {} : { reply_markup: { inline_keyboard: extra.keyboard } },
-        ...extra.replyTo === void 0 ? {} : { reply_parameters: { message_id: extra.replyTo, allow_sending_without_reply: true } }
-      },
-      options
-    );
-  }
-  editText(chatId, messageId, html3, keyboard, options) {
-    return this.call(
-      "editMessageText",
-      {
-        chat_id: chatId,
-        message_id: messageId,
-        text: html3,
-        parse_mode: "HTML",
-        link_preview_options: { is_disabled: true },
-        reply_markup: { inline_keyboard: keyboard ?? [] }
-      },
-      options
-    );
-  }
-  answerCallback(id, text3, options) {
-    return this.call("answerCallbackQuery", { callback_query_id: id, ...text3 === void 0 ? {} : { text: text3 } }, options);
-  }
-  deleteMessages(chatId, messageIds, options) {
-    return this.call("deleteMessages", { chat_id: chatId, message_ids: messageIds }, options);
-  }
-};
 
 // src/llm/shared.ts
 var NO_TOOLS_PREAMBLE = [
@@ -89333,6 +89223,201 @@ async function writeDraft(ctx, story, options = {}) {
   return { html: html3, mediaPostId, note: notes.length === 0 ? null : notes.join(" ") };
 }
 
+// src/platform.ts
+function sleep(ms, signal) {
+  return new Promise((resolve2) => {
+    if (signal.aborted) {
+      resolve2();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve2();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve2();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+function errorMessage(cause) {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+// src/telegram.ts
+import { randomBytes } from "node:crypto";
+var TelegramError = class extends Error {
+  /** HTTP-like code from the Bot API: 400 bad request, 401 bad token, 403 no rights, 409 conflict, 429 flood. */
+  code;
+  retryAfter;
+  constructor(code, description, retryAfter = null) {
+    super(description);
+    this.name = "TelegramError";
+    this.code = code;
+    this.retryAfter = retryAfter;
+  }
+};
+function encodeMultipart(fields, files) {
+  const boundary = `----newsdesk${randomBytes(12).toString("hex")}`;
+  const chunks = [];
+  const text3 = (value) => chunks.push(new TextEncoder().encode(value));
+  for (const [name, value] of Object.entries(fields)) {
+    text3(`--${boundary}\r
+Content-Disposition: form-data; name="${name}"\r
+\r
+${value}\r
+`);
+  }
+  for (const file2 of files) {
+    const safeName = file2.filename.replace(/["\r\n]/gu, "_");
+    text3(
+      `--${boundary}\r
+Content-Disposition: form-data; name="${file2.field}"; filename="${safeName}"\r
+Content-Type: ${file2.contentType}\r
+\r
+`
+    );
+    chunks.push(file2.data);
+    text3("\r\n");
+  }
+  text3(`--${boundary}--\r
+`);
+  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { body, contentType: `multipart/form-data; boundary=${boundary}` };
+}
+var TelegramApi = class {
+  base;
+  httpFetch;
+  constructor(options) {
+    this.base = `${options.apiBase.replace(/\/+$/u, "")}/bot${options.token}`;
+    this.httpFetch = options.fetch;
+  }
+  async request(method, init, options) {
+    const timeout = AbortSignal.timeout(options.timeoutMs ?? 3e4);
+    const signal = options.signal === void 0 ? timeout : AbortSignal.any([options.signal, timeout]);
+    let response;
+    try {
+      response = await this.httpFetch(`${this.base}/${method}`, {
+        method: "POST",
+        headers: { "content-type": init.contentType },
+        body: init.body,
+        signal
+      });
+    } catch (cause) {
+      if (options.signal?.aborted === true) throw cause;
+      const reason = cause instanceof Error ? cause.name === "TimeoutError" ? "\u043D\u0435\u0442 \u043E\u0442\u0432\u0435\u0442\u0430" : cause.message : String(cause);
+      throw new TelegramError(0, `Telegram \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D (${method}): ${reason}`);
+    }
+    let envelope;
+    try {
+      envelope = await response.json();
+    } catch {
+      throw new TelegramError(response.status, `Telegram \u043E\u0442\u0432\u0435\u0442\u0438\u043B \u043D\u0435 JSON (${method}), \u043A\u043E\u0434 ${response.status}`);
+    }
+    if (!envelope.ok || envelope.result === void 0) {
+      throw new TelegramError(
+        envelope.error_code ?? response.status,
+        envelope.description ?? `\u041E\u0448\u0438\u0431\u043A\u0430 Telegram (${method})`,
+        envelope.parameters?.retry_after ?? null
+      );
+    }
+    return envelope.result;
+  }
+  /** One retry after a flood wait of up to 30 seconds; everything else is thrown to the caller. */
+  async withFloodRetry(run, options) {
+    try {
+      return await run();
+    } catch (cause) {
+      if (!(cause instanceof TelegramError) || cause.code !== 429 || cause.retryAfter === null || cause.retryAfter > 30) {
+        throw cause;
+      }
+      if (options.signal?.aborted === true) throw cause;
+      await new Promise((resolve2) => {
+        const timer = setTimeout(resolve2, ((cause.retryAfter ?? 1) + 1) * 1e3);
+        options.signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            resolve2();
+          },
+          { once: true }
+        );
+      });
+      return run();
+    }
+  }
+  call(method, params = {}, options = {}) {
+    return this.withFloodRetry(
+      () => this.request(method, { body: JSON.stringify(params), contentType: "application/json" }, options),
+      options
+    );
+  }
+  /** Multipart call. Non-string params are JSON-encoded, as the Bot API expects. */
+  upload(method, params, files, options = {}) {
+    const fields = {};
+    for (const [key, value] of Object.entries(params)) {
+      if (value === void 0 || value === null) continue;
+      fields[key] = typeof value === "string" ? value : JSON.stringify(value);
+    }
+    return this.withFloodRetry(
+      () => this.request(method, encodeMultipart(fields, files), { timeoutMs: 18e4, ...options }),
+      options
+    );
+  }
+  getMe(options) {
+    return this.call("getMe", {}, options);
+  }
+  getUpdates(offset, timeoutSec, options) {
+    return this.call(
+      "getUpdates",
+      { offset, timeout: timeoutSec, allowed_updates: ["message", "callback_query"] },
+      { ...options, timeoutMs: (timeoutSec + 15) * 1e3 }
+    );
+  }
+  sendText(chatId, html3, extra = {}, options) {
+    const preview = extra.disablePreview === true ? { link_preview_options: { is_disabled: true } } : extra.previewUrl === void 0 ? {} : { link_preview_options: { url: extra.previewUrl, prefer_large_media: true } };
+    return this.call(
+      "sendMessage",
+      {
+        chat_id: chatId,
+        text: html3,
+        parse_mode: "HTML",
+        ...preview,
+        ...extra.keyboard === void 0 ? {} : { reply_markup: { inline_keyboard: extra.keyboard } },
+        ...extra.replyTo === void 0 ? {} : { reply_parameters: { message_id: extra.replyTo, allow_sending_without_reply: true } }
+      },
+      options
+    );
+  }
+  editText(chatId, messageId, html3, keyboard, options) {
+    return this.call(
+      "editMessageText",
+      {
+        chat_id: chatId,
+        message_id: messageId,
+        text: html3,
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true },
+        reply_markup: { inline_keyboard: keyboard ?? [] }
+      },
+      options
+    );
+  }
+  answerCallback(id, text3, options) {
+    return this.call("answerCallbackQuery", { callback_query_id: id, ...text3 === void 0 ? {} : { text: text3 } }, options);
+  }
+  deleteMessages(chatId, messageIds, options) {
+    return this.call("deleteMessages", { chat_id: chatId, message_ids: messageIds }, options);
+  }
+};
+
 // src/publisher.ts
 var MAX_PHOTO_BYTES = 95e5;
 var MAX_VIDEO_BYTES = 49e6;
@@ -89342,6 +89427,9 @@ var MediaError = class extends Error {
     this.name = "MediaError";
   }
 };
+function downloadPhoto(httpFetch, url2, signal) {
+  return download(httpFetch, url2, MAX_PHOTO_BYTES, signal);
+}
 async function download(httpFetch, url2, maxBytes, signal) {
   const timeout = AbortSignal.timeout(12e4);
   let response;
@@ -89673,12 +89761,19 @@ function entitiesToHtml(text3, entities) {
   }
   return html3;
 }
-var HELP = [
-  "<b>\u0427\u0442\u043E \u044F \u0443\u043C\u0435\u044E</b>",
-  "\u0421\u0430\u043C \u0441\u043B\u0435\u0436\u0443 \u0437\u0430 \u043A\u0430\u043D\u0430\u043B\u0430\u043C\u0438 \u0438\u0437 \u0441\u043F\u0438\u0441\u043A\u0430. \u041A\u0430\u043A \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E\u044F\u0432\u043B\u044F\u0435\u0442\u0441\u044F \u043D\u043E\u0432\u043E\u0441\u0442\u044C, \u0441\u0440\u0430\u0437\u0443 \u043F\u0440\u0438\u0441\u044B\u043B\u0430\u044E \u0435\u0451 \u043E\u0440\u0438\u0433\u0438\u043D\u0430\u043B, \u0430 \u0441\u043B\u0435\u0434\u043E\u043C, \u043E\u0442\u0432\u0435\u0442\u043E\u043C \u043D\u0430 \u043D\u0435\u0433\u043E, \u2014 \u0433\u043E\u0442\u043E\u0432\u044B\u0439 \u043F\u043E\u0441\u0442 \u0441 \u043A\u043D\u043E\u043F\u043A\u0430\u043C\u0438 \xAB\u0420\u0430\u0437\u043C\u0435\u0441\u0442\u0438\u0442\u044C\xBB \u0438 \xAB\u041E\u0442\u043A\u0430\u0437\u0430\u0442\u044C\xBB. \u041D\u0435\u0438\u043D\u0442\u0435\u0440\u0435\u0441\u043D\u043E\u0435 \u043C\u043E\u0436\u043D\u043E \u043E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C \u0441\u0440\u0430\u0437\u0443, \u043D\u0435 \u0434\u043E\u0436\u0438\u0434\u0430\u044F\u0441\u044C \u043F\u043E\u0441\u0442\u0430.",
-  "",
-  "\u041F\u0435\u0440\u0435\u0448\u043B\u0438\u0442\u0435 \u043C\u043D\u0435 \u043B\u044E\u0431\u043E\u0439 \u043F\u043E\u0441\u0442 \u2014 \u043F\u043E\u0434\u0433\u043E\u0442\u043E\u0432\u043B\u044E \u0435\u0433\u043E \u0432\u043D\u0435 \u043E\u0447\u0435\u0440\u0435\u0434\u0438.",
-  "",
+function help(reviewDrafts) {
+  const flow = reviewDrafts ? [
+    "\u0421\u0430\u043C \u0441\u043B\u0435\u0436\u0443 \u0437\u0430 \u043A\u0430\u043D\u0430\u043B\u0430\u043C\u0438 \u0438\u0437 \u0441\u043F\u0438\u0441\u043A\u0430. \u041A\u0430\u043A \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E\u044F\u0432\u043B\u044F\u0435\u0442\u0441\u044F \u043D\u043E\u0432\u043E\u0441\u0442\u044C, \u0441\u0440\u0430\u0437\u0443 \u043F\u0440\u0438\u0441\u044B\u043B\u0430\u044E \u0435\u0451 \u043E\u0440\u0438\u0433\u0438\u043D\u0430\u043B, \u0430 \u0441\u043B\u0435\u0434\u043E\u043C, \u043E\u0442\u0432\u0435\u0442\u043E\u043C \u043D\u0430 \u043D\u0435\u0433\u043E, \u2014 \u0433\u043E\u0442\u043E\u0432\u044B\u0439 \u043F\u043E\u0441\u0442 \u0441 \u043A\u043D\u043E\u043F\u043A\u0430\u043C\u0438 \xAB\u0420\u0430\u0437\u043C\u0435\u0441\u0442\u0438\u0442\u044C\xBB \u0438 \xAB\u041E\u0442\u043A\u0430\u0437\u0430\u0442\u044C\xBB. \u041D\u0435\u0438\u043D\u0442\u0435\u0440\u0435\u0441\u043D\u043E\u0435 \u043C\u043E\u0436\u043D\u043E \u043E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C \u0441\u0440\u0430\u0437\u0443, \u043D\u0435 \u0434\u043E\u0436\u0438\u0434\u0430\u044F\u0441\u044C \u043F\u043E\u0441\u0442\u0430.",
+    "",
+    "\u041F\u0435\u0440\u0435\u0448\u043B\u0438\u0442\u0435 \u043C\u043D\u0435 \u043B\u044E\u0431\u043E\u0439 \u043F\u043E\u0441\u0442 \u2014 \u043F\u043E\u0434\u0433\u043E\u0442\u043E\u0432\u043B\u044E \u0435\u0433\u043E \u0432\u043D\u0435 \u043E\u0447\u0435\u0440\u0435\u0434\u0438."
+  ] : [
+    "\u0421\u0430\u043C \u0441\u043B\u0435\u0436\u0443 \u0437\u0430 \u043A\u0430\u043D\u0430\u043B\u0430\u043C\u0438 \u0438\u0437 \u0441\u043F\u0438\u0441\u043A\u0430. \u041A\u0430\u043A \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E\u044F\u0432\u043B\u044F\u0435\u0442\u0441\u044F \u043D\u043E\u0432\u043E\u0441\u0442\u044C, \u043F\u0440\u0438\u0441\u044B\u043B\u0430\u044E \u0441\u0430\u043C \u043F\u043E\u0441\u0442 \u0438\u0437 \u043A\u0430\u043D\u0430\u043B\u0430, \u043A\u0430\u043A \u043E\u043D \u0435\u0441\u0442\u044C, \u0441 \u043A\u043D\u043E\u043F\u043A\u0430\u043C\u0438 \xAB\u041F\u0440\u0438\u043D\u044F\u0442\u044C\xBB \u0438 \xAB\u041E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C\xBB. \xAB\u041F\u0440\u0438\u043D\u044F\u0442\u044C\xBB \u2014 \u043F\u0435\u0440\u0435\u043F\u0438\u0448\u0443 \u0435\u0433\u043E \u0432 \u0441\u0442\u0438\u043B\u0435 \u043A\u0430\u043D\u0430\u043B\u0430 \u0438 \u0441\u0440\u0430\u0437\u0443 \u043E\u043F\u0443\u0431\u043B\u0438\u043A\u0443\u044E. \u042D\u0442\u043E \u0436\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u043F\u043E\u0442\u043E\u043C \u043F\u043E\u043A\u0430\u0436\u0435\u0442 \u0438\u0442\u043E\u0433.",
+    "",
+    "\u041F\u0435\u0440\u0435\u0448\u043B\u0438\u0442\u0435 \u043C\u043D\u0435 \u043B\u044E\u0431\u043E\u0439 \u043F\u043E\u0441\u0442 \u2014 \u043E\u0442\u0432\u0435\u0447\u0443 \u043D\u0430 \u043D\u0435\u0433\u043E \u0442\u0435\u043C\u0438 \u0436\u0435 \u043A\u043D\u043E\u043F\u043A\u0430\u043C\u0438."
+  ];
+  return ["<b>\u0427\u0442\u043E \u044F \u0443\u043C\u0435\u044E</b>", ...flow, "", ...HELP_COMMANDS].join("\n");
+}
+var HELP_COMMANDS = [
   "/status \u2014 \u043A\u0430\u043A \u0438\u0434\u0443\u0442 \u0434\u0435\u043B\u0430",
   "/sources \u2014 \u0441\u043F\u0438\u0441\u043E\u043A \u043A\u0430\u043D\u0430\u043B\u043E\u0432",
   "/add @\u043A\u0430\u043D\u0430\u043B \u2014 \u0434\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u043A\u0430\u043D\u0430\u043B",
@@ -89687,7 +89782,7 @@ var HELP = [
   "/queue \u2014 \u0447\u0442\u043E \u0436\u0434\u0451\u0442 \u0440\u0435\u0448\u0435\u043D\u0438\u044F",
   "/collect \u2014 \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u043A\u0430\u043D\u0430\u043B\u044B \u0441\u0435\u0439\u0447\u0430\u0441",
   "/cancel \u2014 \u0432\u044B\u0439\u0442\u0438 \u0438\u0437 \u043F\u0440\u0430\u0432\u043A\u0438 \u0442\u0435\u043A\u0441\u0442\u0430"
-].join("\n");
+];
 function mainKeyboard(storyId, tag) {
   return [
     [
@@ -89703,6 +89798,27 @@ function mainKeyboard(storyId, tag) {
 function sourceKeyboard(storyId, tag) {
   return [[{ text: "\u274C \u041E\u0442\u043A\u0430\u0437\u0430\u0442\u044C", callback_data: `r:${storyId}@${tag}` }]];
 }
+function decisionKeyboard(storyId, tag, retry = false) {
+  return [
+    [
+      { text: retry ? "\u{1F501} \u0415\u0449\u0451 \u0440\u0430\u0437" : "\u2705 \u041F\u0440\u0438\u043D\u044F\u0442\u044C", callback_data: `ok:${storyId}@${tag}` },
+      { text: "\u274C \u041E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C", callback_data: `r:${storyId}@${tag}` }
+    ]
+  ];
+}
+function isFinalRefusal(cause) {
+  return cause instanceof TelegramError && (cause.code === 400 || cause.code === 403);
+}
+function linksOf(json2) {
+  try {
+    const value = JSON.parse(json2 ?? "[]");
+    return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+var CARD_CAPTION_LIMIT = 1024;
+var CARD_TEXT_LIMIT = 4096;
 var SOURCE_TEXT_LIMIT = 3500;
 function editKeyboard(storyId, tag) {
   return [
@@ -89871,6 +89987,10 @@ var BotController = class {
    * preview with the picture. The draft comes later as a reply to this message.
    */
   async sendSourceCard(api, ownerChatId, story, signal) {
+    if (!(await this.engine.config()).editorial.reviewDrafts) {
+      await this.sendOriginalCard(api, ownerChatId, story, signal);
+      return;
+    }
     const posts = this.engine.store.postsOfStory(story.id);
     const first2 = posts[0];
     const lines = [];
@@ -89894,7 +90014,191 @@ var BotController = class {
     );
     if (!this.engine.store.claimSourceCard(story.id, ownerChatId, card.message_id)) {
       await api.deleteMessages(ownerChatId, [card.message_id]).catch(() => void 0);
+      return;
     }
+    const current = this.engine.store.getStory(story.id);
+    if (current?.approved === 1) await this.showWorking(current);
+  }
+  /**
+   * Without draft review, the bot's answer to hand-sent material is the
+   * story's card, with the two decisions on it. The card is reserved (id 0)
+   * while the answer is on its way, so the usual delivery does not send a
+   * second one; if the answer fails, the reservation is freed and the usual
+   * delivery sends the card instead.
+   */
+  async answerWithCard(storyId, chatId, html3, reply) {
+    if (chatId !== void 0) this.engine.store.setSourceCard(storyId, chatId, 0);
+    let sent;
+    try {
+      sent = await reply(html3, decisionKeyboard(storyId, this.tag()));
+    } finally {
+      if (chatId !== void 0) {
+        if (sent?.message_id !== void 0) this.engine.store.setSourceCard(storyId, chatId, sent.message_id);
+        else this.engine.store.updateStory(storyId, { source_chat_id: null, source_message_id: null });
+      }
+    }
+  }
+  /**
+   * The source post as it is in its channel, with Принять and Отклонить in
+   * the same message: its own text and formatting, and its photo or video
+   * when there is one and the text fits a caption, else its text with a
+   * preview of the post. This one message later shows the outcome.
+   */
+  async sendOriginalCard(api, ownerChatId, story, signal) {
+    const posts = this.engine.store.postsOfStory(story.id);
+    const first2 = posts[0];
+    const source = first2 === void 0 || first2.source_handle === "manual" ? `\u2116${story.id}` : `${first2.url === "" ? escapeHtml(`@${first2.source_handle}`) : `<a href="${escapeHtml(first2.url)}">@${escapeHtml(first2.source_handle)}</a>`} \xB7 \u2116${story.id}`;
+    const footer = `
+
+${source}`;
+    const plain = (first2?.text ?? story.summary).trim();
+    const formatted = first2?.html !== null && first2?.html !== void 0 && first2.html.trim() !== "" ? sanitizeTelegramHtml(first2.html) : escapeHtml(plain);
+    const fits = (limit) => visibleLength(formatted) + visibleLength(footer) <= limit;
+    const keyboard = decisionKeyboard(story.id, this.tag());
+    const media = first2 === void 0 ? [] : usableMedia(first2);
+    const single = media.length === 1 ? media[0] : null;
+    const refused = (cause) => !signal.aborted && cause instanceof TelegramError && cause.code === 400;
+    let card = null;
+    if (single !== null && fits(CARD_CAPTION_LIMIT) && (single.fileId !== void 0 || single.kind === "photo")) {
+      const kind = single.kind === "photo" || single.kind === "video" || single.kind === "animation" || single.kind === "document" ? single.kind : "photo";
+      const method = { photo: "sendPhoto", video: "sendVideo", animation: "sendAnimation", document: "sendDocument" }[kind];
+      const params = { chat_id: ownerChatId, caption: `${formatted}${footer}`, parse_mode: "HTML", reply_markup: { inline_keyboard: keyboard } };
+      try {
+        if (single.fileId !== void 0) {
+          card = await api.call(method, { ...params, [kind]: single.fileId }, { signal });
+        } else if (single.url !== null) {
+          const data2 = await downloadPhoto(this.engine.platform.fetch, single.url, signal);
+          card = await api.upload("sendPhoto", { ...params, photo: "attach://card" }, [{ field: "card", filename: "photo.jpg", contentType: "image/jpeg", data: data2 }], { signal });
+        }
+      } catch (cause) {
+        if (!(cause instanceof MediaError) && !refused(cause)) throw cause;
+        this.engine.log("warn", "bot", `\u2116${story.id}: \u043A\u0430\u0440\u0442\u0438\u043D\u043A\u0430 \u0434\u043B\u044F \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0438 \u043D\u0435 \u043F\u0440\u043E\u0448\u043B\u0430 (${errorMessage(cause)}), \u0448\u043B\u044E \u0442\u0435\u043A\u0441\u0442\u043E\u043C`, story.id);
+      }
+    }
+    if (card === null) {
+      const hasMedia = first2 !== void 0 && (media.length > 0 || parseMedia(first2.media_json).length > 0);
+      const ownLink = first2 === void 0 ? void 0 : linksOf(first2.links_json).find((link) => /^https?:\/\//iu.test(link));
+      const preview = hasMedia && first2.url !== "" ? { previewUrl: first2.url } : ownLink !== void 0 ? { previewUrl: ownLink } : { disablePreview: true };
+      const body = fits(CARD_TEXT_LIMIT) ? formatted : escapeHtml(truncate(plain, CARD_TEXT_LIMIT - 200));
+      try {
+        card = await api.sendText(ownerChatId, `${body}${footer}`, { keyboard, ...preview }, { signal });
+      } catch (cause) {
+        if (!refused(cause)) throw cause;
+        this.engine.log("warn", "bot", `\u2116${story.id}: Telegram \u043D\u0435 \u043F\u0440\u0438\u043D\u044F\u043B \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0443 (${errorMessage(cause)}), \u0448\u043B\u044E \u0431\u0435\u0437 \u043E\u0444\u043E\u0440\u043C\u043B\u0435\u043D\u0438\u044F`, story.id);
+        card = await api.sendText(ownerChatId, `${escapeHtml(truncate(plain, CARD_TEXT_LIMIT - 200))}
+
+${escapeHtml(first2 === void 0 || first2.source_handle === "manual" ? "" : `@${first2.source_handle} \xB7 `)}\u2116${story.id}`, { keyboard, disablePreview: true }, { signal });
+      }
+    }
+    if (!this.engine.store.claimSourceCard(story.id, ownerChatId, card.message_id)) {
+      await api.deleteMessages(ownerChatId, [card.message_id]).catch(() => void 0);
+      return;
+    }
+    const current = this.engine.store.getStory(story.id);
+    if (current?.approved === 1) await this.showWorking(current);
+    else if (current?.status === "proposed" && current.last_error !== null) await this.showProblem(current, current.last_error.replace(/^Не опубликовано:\s*/u, ""));
+  }
+  /** Edits a card in place: its text, or its caption when it is a photo or video. */
+  async editNow(api, chatId, messageId, html3, keyboard) {
+    try {
+      await api.editText(chatId, messageId, html3, keyboard);
+    } catch (cause) {
+      if (!/there is no text in the message/iu.test(errorMessage(cause))) throw cause;
+      await api.call("editMessageCaption", {
+        chat_id: chatId,
+        message_id: messageId,
+        caption: html3,
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: keyboard ?? [] }
+      });
+    }
+  }
+  /**
+   * Edits a card and makes sure the edit lands: when Telegram cannot be
+   * reached, the edit is remembered and made again by the usual delivery
+   * (replayEdits), so a card never stays on "⏳" or with stale buttons. Only
+   * the latest edit of a message is kept; a refusal (gone, too old, not
+   * modified) counts as done.
+   */
+  async editCardMessage(api, chatId, messageId, html3, keyboard) {
+    const key = `${chatId}:${messageId}`;
+    const edit = { chatId, messageId, html: html3, keyboard };
+    this.setRedo(key, edit);
+    try {
+      await this.editNow(api, chatId, messageId, html3, keyboard);
+      this.clearRedo(key, edit);
+    } catch (cause) {
+      if (isFinalRefusal(cause)) this.clearRedo(key, edit);
+      throw cause;
+    }
+  }
+  /** Crosses out a pending edit if it is still this one. */
+  clearRedo(key, edit) {
+    const pending = this.engine.store.getState("card_redo") ?? {};
+    if (pending[key] !== void 0 && JSON.stringify(pending[key]) === JSON.stringify(edit)) this.setRedo(key, null);
+  }
+  setRedo(key, edit) {
+    const pending = this.engine.store.getState("card_redo") ?? {};
+    if (edit === null && pending[key] === void 0) return;
+    if (edit === null) delete pending[key];
+    else pending[key] = edit;
+    const keys = Object.keys(pending);
+    for (const old of keys.slice(0, Math.max(0, keys.length - 200))) delete pending[old];
+    this.engine.store.setState("card_redo", pending);
+  }
+  /** How many card edits wait for Telegram. */
+  pendingEdits() {
+    return Object.keys(this.engine.store.getState("card_redo") ?? {}).length;
+  }
+  /** Makes the card edits Telegram could not take earlier. False if it still cannot be reached. */
+  async replayEdits(api) {
+    const keys = Object.keys(this.engine.store.getState("card_redo") ?? {});
+    for (const key of keys) {
+      const edit = (this.engine.store.getState("card_redo") ?? {})[key];
+      if (edit === void 0) continue;
+      try {
+        await this.editCardMessage(api, edit.chatId, edit.messageId, edit.html, edit.keyboard);
+      } catch (cause) {
+        if (!isFinalRefusal(cause)) return false;
+      }
+    }
+    return true;
+  }
+  /** The message that stands for the story now: its card, or the proposal's message with buttons. */
+  cardTarget(story) {
+    return this.sourceCard(story) ?? this.controlMessageId(story);
+  }
+  /** After Принять: the card says the post is being written and published. */
+  async showWorking(story) {
+    const target = this.cardTarget(story);
+    const api = this.engine.api(await this.engine.config());
+    if (target === null || api === null) return;
+    await this.editCardMessage(api, target.chatId, target.messageId, `\u23F3 \u2116${story.id}: \u043F\u0438\u0448\u0443 \u043F\u043E\u0441\u0442 \u0432 \u0441\u0442\u0438\u043B\u0435 \u043A\u0430\u043D\u0430\u043B\u0430 \u0438 \u043F\u0443\u0431\u043B\u0438\u043A\u0443\u044E\u2026
+\xAB${this.opening(story)}\xBB`, null).catch(() => void 0);
+  }
+  /**
+   * Something went wrong: the card says what and offers to try again.
+   * "Ещё раз" accepts the story (writes and publishes); with redraft it only
+   * brings the story back to have its draft written for review.
+   */
+  async showProblem(story, problem, redraft = false) {
+    const target = this.cardTarget(story);
+    const api = this.engine.api(await this.engine.config());
+    if (target === null || api === null) return;
+    const [html3, keyboard] = this.problemCard(story, problem, redraft);
+    await this.editCardMessage(api, target.chatId, target.messageId, html3, keyboard).catch(() => void 0);
+  }
+  problemCard(story, problem, redraft) {
+    const keyboard = redraft ? [[{ text: "\u{1F501} \u0415\u0449\u0451 \u0440\u0430\u0437", callback_data: `rs:${story.id}@${this.tag()}` }, { text: "\u274C \u041E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C", callback_data: `r:${story.id}@${this.tag()}` }]] : decisionKeyboard(story.id, this.tag(), true);
+    return [`\u26A0\uFE0F \u2116${story.id}: ${escapeHtml(problem)}
+\xAB${this.opening(story)}\xBB`, keyboard];
+  }
+  /** Writes the ⚠️ edit down at once, to be made by the next delivery: for when the service is stopping. */
+  rememberProblem(story, problem) {
+    const target = this.cardTarget(story);
+    if (target === null) return;
+    const [html3, keyboard] = this.problemCard(story, problem, false);
+    this.setRedo(`${target.chatId}:${target.messageId}`, { chatId: target.chatId, messageId: target.messageId, html: html3, keyboard });
   }
   /** Sends the preview (exactly what the channel will get) and the message with buttons under it. */
   async sendProposal(api, ownerChatId, story, signal) {
@@ -89929,7 +90233,7 @@ var BotController = class {
     try {
       const api = this.engine.api(await this.engine.config());
       if (api === null) return;
-      await api.editText(target.chatId, target.messageId, html3, keyboard);
+      await this.editCardMessage(api, target.chatId, target.messageId, html3, keyboard);
     } catch {
     }
   }
@@ -89954,6 +90258,35 @@ var BotController = class {
     if (options.keepSource !== true) removed += await this.retireSourceCard(api, story);
     return removed;
   }
+  /**
+   * For a change of mode: deletes every message of a waiting story, or, for
+   * messages too old to delete, takes their buttons away. Returns false when
+   * Telegram could not be reached, so the story keeps its message ids and is
+   * tried again; a refusal (already gone, too old, nothing to change) counts as done.
+   */
+  async takeAway(api, story) {
+    const groups = [];
+    const ids = this.proposalIds(story);
+    if (story.proposal_chat_id !== null && ids.length > 0) groups.push({ chatId: story.proposal_chat_id, ids });
+    const card = this.sourceCard(story);
+    if (card !== null) groups.push({ chatId: card.chatId, ids: [card.messageId] });
+    for (const group of groups) {
+      try {
+        await api.deleteMessages(group.chatId, group.ids);
+      } catch (cause) {
+        if (!isFinalRefusal(cause)) return false;
+        for (const messageId of group.ids) {
+          try {
+            await api.call("editMessageReplyMarkup", { chat_id: group.chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } });
+          } catch (inner) {
+            if (!isFinalRefusal(inner)) return false;
+          }
+        }
+      }
+      for (const messageId of group.ids) this.setRedo(`${group.chatId}:${messageId}`, null);
+    }
+    return true;
+  }
   /** Marks an outdated proposal so its buttons cannot be pressed by mistake. */
   retireProposal(story, label) {
     return this.editControl(story, `<b>\u2116${story.id}</b> \xB7 ${escapeHtml(label)}`, null);
@@ -89966,7 +90299,8 @@ var BotController = class {
   }
   /** The first words of the post, for the one-line outcome message. */
   opening(story) {
-    const text3 = story.draft_html === null ? story.title : htmlToPlain(story.draft_html);
+    const original = this.engine.store.postsOfStory(story.id)[0]?.text ?? "";
+    const text3 = story.draft_html !== null ? htmlToPlain(story.draft_html) : original.trim() !== "" ? original : story.title;
     const line = text3.replace(/\s+/gu, " ").trim();
     return escapeHtml(truncate(line, 90));
   }
@@ -89987,7 +90321,7 @@ var BotController = class {
     if (ids.length === 0) {
       if (card === null || api === null) return;
       try {
-        await api.editText(card.chatId, card.messageId, html3, keyboard);
+        await this.editCardMessage(api, card.chatId, card.messageId, html3, keyboard);
       } catch {
       }
       store.updateStory(story.id, {
@@ -90087,6 +90421,11 @@ ${escapeHtml(story.last_error)}`;
           await answer("\u041E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u043E");
           return;
         }
+        case "ok": {
+          await this.engine.approve(storyId);
+          await answer("\u041F\u0438\u0448\u0443 \u043F\u043E\u0441\u0442 \u0438 \u043F\u0443\u0431\u043B\u0438\u043A\u0443\u044E");
+          return;
+        }
         case "rr": {
           const reason = REJECT_REASONS[Number.parseInt(rawExtra ?? "", 10)];
           if (reason !== void 0) {
@@ -90158,13 +90497,13 @@ ${escapeHtml(story.last_error)}`;
           await this.engine.pairOwner(chatId);
           await reply(`\u0413\u043E\u0442\u043E\u0432\u043E, \u0442\u0435\u043F\u0435\u0440\u044C \u044F \u0440\u0430\u0431\u043E\u0442\u0430\u044E \u0441 \u0432\u0430\u043C\u0438.
 
-${HELP}`);
+${help(config2.editorial.reviewDrafts)}`);
         } else {
           await reply("\u042D\u0442\u043E\u0442 \u0431\u043E\u0442 \u0435\u0449\u0451 \u043D\u0435 \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u043D \u043A \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0443. \u041E\u0442\u043F\u0440\u0430\u0432\u044C\u0442\u0435 /start \u0438 \u043A\u043E\u0434 \u0438\u0437 \u0430\u0434\u043C\u0438\u043D\u043A\u0438 \u0438\u043B\u0438 \u0438\u0437 \u043E\u043A\u043D\u0430 \u043F\u0440\u043E\u0433\u0440\u0430\u043C\u043C\u044B, \u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: /start 123456");
         }
         return;
       }
-      if (chatId === owner) await reply(HELP);
+      if (chatId === owner) await reply(help(config2.editorial.reviewDrafts));
       else await reply("\u042D\u0442\u043E\u0442 \u0431\u043E\u0442 \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442 \u0442\u043E\u043B\u044C\u043A\u043E \u0441\u043E \u0441\u0432\u043E\u0438\u043C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0435\u043C.");
       return;
     }
@@ -90244,7 +90583,7 @@ ${HELP}`);
     try {
       switch (command) {
         case "/help":
-          await reply(HELP);
+          await reply(help((await this.engine.config()).editorial.reviewDrafts));
           return;
         case "/cancel":
           this.editMode = null;
@@ -90257,7 +90596,7 @@ ${HELP}`);
             `<b>\u0421\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435</b>`,
             `\u0418\u0441\u0442\u043E\u0447\u043D\u0438\u043A\u043E\u0432: ${overview.sources.enabled} \u0438\u0437 ${overview.sources.total}${overview.sources.failing > 0 ? `, \u043D\u0435 \u0447\u0438\u0442\u0430\u0435\u0442\u0441\u044F: ${overview.sources.failing}` : ""}`,
             `\u041F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u0441\u0431\u043E\u0440: ${overview.collector.lastRunAt === null ? "\u0435\u0449\u0451 \u043D\u0435 \u0431\u044B\u043B\u043E" : new Date(overview.collector.lastRunAt).toLocaleString("ru-RU")}`,
-            `\u0416\u0434\u0443\u0442 \u0440\u0430\u0437\u0431\u043E\u0440\u0430: ${overview.newPosts}, \u0436\u0434\u0443\u0442 \u0447\u0435\u0440\u043D\u043E\u0432\u0438\u043A\u0430: ${counts.candidate ?? 0}, \u0436\u0434\u0443\u0442 \u0440\u0435\u0448\u0435\u043D\u0438\u044F: ${counts.proposed ?? 0}`,
+            (await this.engine.config()).editorial.reviewDrafts ? `\u0416\u0434\u0443\u0442 \u0440\u0430\u0437\u0431\u043E\u0440\u0430: ${overview.newPosts}, \u0436\u0434\u0443\u0442 \u0447\u0435\u0440\u043D\u043E\u0432\u0438\u043A\u0430: ${counts.candidate ?? 0}, \u0436\u0434\u0443\u0442 \u0440\u0435\u0448\u0435\u043D\u0438\u044F: ${counts.proposed ?? 0}` : `\u0416\u0434\u0443\u0442 \u0440\u0430\u0437\u0431\u043E\u0440\u0430: ${overview.newPosts}, \u0436\u0434\u0443\u0442 \u0440\u0435\u0448\u0435\u043D\u0438\u044F: ${(counts.candidate ?? 0) + (counts.proposed ?? 0)}`,
             `\u041E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u043D\u043E: ${counts.published ?? 0}, \u043E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u043E: ${counts.rejected ?? 0}, \u043E\u0442\u0441\u0435\u044F\u043D\u043E: ${counts.filtered ?? 0}${(counts.failed ?? 0) > 0 ? `, \u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u0434\u0433\u043E\u0442\u043E\u0432\u0438\u0442\u044C: ${counts.failed}` : ""}`
           ];
           for (const problem of overview.problems) lines.push(`\u26A0\uFE0F ${escapeHtml(problem)}`);
@@ -90317,6 +90656,31 @@ ${failed.join("\n")}`);
           await reply("\u041F\u0440\u043E\u0432\u0435\u0440\u044F\u044E \u043A\u0430\u043D\u0430\u043B\u044B. \u0415\u0441\u043B\u0438 \u043F\u043E\u044F\u0432\u0438\u0442\u0441\u044F \u0447\u0442\u043E-\u0442\u043E \u0441\u0442\u043E\u044F\u0449\u0435\u0435, \u043F\u0440\u0438\u0448\u043B\u044E.");
           return;
         case "/queue": {
+          const config2 = await this.engine.config();
+          if (!config2.editorial.reviewDrafts) {
+            const waiting2 = this.engine.store.listStories({ statuses: ["candidate", "proposed"], limit: 20, offset: 0 }).filter((story) => story.approved === 0 && story.source_message_id !== 0 && story.proposal_message_ids === null);
+            if (waiting2.length === 0) {
+              await reply("\u0421\u0435\u0439\u0447\u0430\u0441 \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u0436\u0434\u0451\u0442 \u0440\u0435\u0448\u0435\u043D\u0438\u044F.");
+              return;
+            }
+            const api = this.engine.api(config2);
+            let kept = 0;
+            for (const listed of waiting2) {
+              const story = this.engine.store.getStory(listed.id);
+              if (story === void 0 || story.approved !== 0 || story.source_message_id === null || story.source_message_id <= 0) continue;
+              if (story.status !== "candidate" && story.status !== "proposed") continue;
+              if (api === null || !await this.takeAway(api, story)) {
+                kept += 1;
+                continue;
+              }
+              this.engine.store.forgetCard(story.id, story.source_message_id);
+            }
+            this.engine.kickPipeline();
+            await reply(
+              kept === 0 ? `\u0416\u0434\u0443\u0442 \u0440\u0435\u0448\u0435\u043D\u0438\u044F: ${waiting2.length}. \u041F\u0440\u0438\u0441\u044B\u043B\u0430\u044E \u0435\u0449\u0451 \u0440\u0430\u0437.` : `\u0416\u0434\u0443\u0442 \u0440\u0435\u0448\u0435\u043D\u0438\u044F: ${waiting2.length}. Telegram \u043D\u0435 \u0434\u0430\u043B \u0443\u0431\u0440\u0430\u0442\u044C \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0438 (${kept}), \u043E\u043D\u0438 \u043E\u0441\u0442\u0430\u044E\u0442\u0441\u044F \u0432\u044B\u0448\u0435 \u0432 \u0447\u0430\u0442\u0435; \u043F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 /queue \u043F\u043E\u0437\u0436\u0435.`
+            );
+            return;
+          }
           const waiting = this.engine.listStories({ statuses: ["proposed"], limit: 20 });
           if (waiting.length === 0) {
             await reply("\u0421\u0435\u0439\u0447\u0430\u0441 \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u0436\u0434\u0451\u0442 \u0440\u0435\u0448\u0435\u043D\u0438\u044F.");
@@ -90407,8 +90771,24 @@ ${failed.join("\n")}`);
       media,
       fingerprint: fingerprint(text3)
     });
+    const simple = !(await this.engine.config()).editorial.reviewDrafts;
+    const chatId = messages[0]?.chat.id;
     if (result.kind === "known") {
       const story = result.story;
+      if (simple && (story.status === "proposed" || story.status === "publishing")) {
+        if (story.approved === 1 || story.status === "publishing") {
+          await reply(`\u2116${story.id} \u0443\u0436\u0435 \u043F\u0440\u0438\u043D\u044F\u0442: \u043F\u0438\u0448\u0443 \u043F\u043E\u0441\u0442 \u0438 \u043F\u0443\u0431\u043B\u0438\u043A\u0443\u044E.`);
+          return story.id;
+        }
+        const api = this.engine.api(await this.engine.config());
+        if (api === null || !await this.takeAway(api, story) || !this.engine.store.forgetMessages(story.id)) {
+          await reply(`\u2116${story.id} \u0443\u0436\u0435 \u0436\u0434\u0451\u0442 \u0440\u0435\u0448\u0435\u043D\u0438\u044F, \u0435\u0433\u043E \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0432\u044B\u0448\u0435 \u0432 \u0447\u0430\u0442\u0435.`);
+          return story.id;
+        }
+        await this.answerWithCard(story.id, chatId, `\u2116${story.id}: \xAB${escapeHtml(truncate(text3.replace(/\s+/gu, " ").trim(), 90))}\xBB
+\u042D\u0442\u043E \u0443\u0436\u0435 \u0436\u0434\u0451\u0442 \u0440\u0435\u0448\u0435\u043D\u0438\u044F. \u041E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u0442\u044C \u0432 \u043A\u0430\u043D\u0430\u043B?`, reply);
+        return story.id;
+      }
       if (story.status === "published" || story.status === "own") {
         await reply(`\u041F\u043E\u0445\u043E\u0436\u0435, \u044D\u0442\u043E \u0443\u0436\u0435 \u0435\u0441\u0442\u044C \u043D\u0430 \u043A\u0430\u043D\u0430\u043B\u0435${story.published_url === null ? "" : `: ${escapeHtml(story.published_url)}`}
 \xAB${escapeHtml(truncate(story.title, 120))}\xBB`);
@@ -90425,6 +90805,24 @@ ${failed.join("\n")}`);
     }
     const warning = result.similar === null ? "" : `
 \u041F\u043E\u0445\u043E\u0436\u0435\u0435 \u0443\u0436\u0435 \u0431\u044B\u043B\u043E \u043D\u0430 \u043A\u0430\u043D\u0430\u043B\u0435: \xAB${escapeHtml(truncate(result.similar.title, 100))}\xBB${result.similar.published_url === null ? "" : ` ${escapeHtml(result.similar.published_url)}`}`;
+    if (simple) {
+      const current = this.engine.store.getStory(result.storyId);
+      if (current?.approved === 1) {
+        await reply(`\u2116${result.storyId} \u0443\u0436\u0435 \u043F\u0440\u0438\u043D\u044F\u0442: \u043F\u0438\u0448\u0443 \u043F\u043E\u0441\u0442 \u0438 \u043F\u0443\u0431\u043B\u0438\u043A\u0443\u044E.`);
+        return result.storyId;
+      }
+      if (current !== void 0 && current.source_message_id !== null && current.source_message_id > 0) {
+        const api = this.engine.api(await this.engine.config());
+        if (api === null || !await this.takeAway(api, current)) {
+          await reply(`\u2116${current.id} \u0443\u0436\u0435 \u0436\u0434\u0451\u0442 \u0440\u0435\u0448\u0435\u043D\u0438\u044F, \u0435\u0433\u043E \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0430 \u0432\u044B\u0448\u0435 \u0432 \u0447\u0430\u0442\u0435.`);
+          return current.id;
+        }
+        this.engine.store.forgetCard(current.id, current.source_message_id);
+      }
+      await this.answerWithCard(result.storyId, chatId, `\u2116${result.storyId}: \xAB${escapeHtml(truncate(text3.replace(/\s+/gu, " ").trim(), 90))}\xBB${warning}
+\u041E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u0442\u044C \u0432 \u043A\u0430\u043D\u0430\u043B?`, reply);
+      return result.storyId;
+    }
     await reply(`\u041F\u0440\u0438\u043D\u044F\u043B, \u0433\u043E\u0442\u043E\u0432\u043B\u044E \u043F\u043E\u0441\u0442 \u2116${result.storyId}.${warning}`);
     return result.storyId;
   }
@@ -104938,6 +105336,29 @@ ${inner}
   };
   return root2.children.map(walk).join("").replace(/ /gu, " ").replace(/[ \t]+\n/gu, "\n").replace(/\n{3,}/gu, "\n\n").trim();
 }
+var HTML_TAGS = { b: "b", strong: "b", i: "i", em: "i", u: "u", ins: "u", s: "s", strike: "s", del: "s", code: "code", pre: "pre", blockquote: "blockquote" };
+function renderHtml($2, root2) {
+  const escape3 = (value) => value.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
+  const walk = (node2) => {
+    if (node2.type === "text") return escape3(node2.data);
+    if (!isElement(node2)) return "";
+    const name = node2.name.toLowerCase();
+    if (name === "br") return "\n";
+    const classes = node2.attribs.class ?? "";
+    if (/\bemoji\b/u.test(classes)) return escape3($2(node2).text());
+    const inner = node2.children.map(walk).join("");
+    if (name === "a") {
+      const href = node2.attribs.href ?? "";
+      if (!/^https?:\/\//iu.test(href) || /^https?:\/\/t\.me\/s\/[^?]+\?q=/iu.test(href)) return inner;
+      const safe = href.replace(/"/gu, "%22").replace(/</gu, "%3C").replace(/>/gu, "%3E").replace(/&/gu, "&amp;");
+      return `<a href="${safe}">${inner}</a>`;
+    }
+    if (name === "tg-spoiler" || /\btg-spoiler\b/u.test(classes)) return `<tg-spoiler>${inner}</tg-spoiler>`;
+    const tag = HTML_TAGS[name];
+    return tag === void 0 ? inner : `<${tag}>${inner}</${tag}>`;
+  };
+  return root2.children.map(walk).join("").replace(/\u00a0/gu, " ").replace(/[ \t]+\n/gu, "\n").replace(/\n{3,}/gu, "\n\n").trim();
+}
 function parseChannelPage(html3, channel) {
   const $2 = load(html3);
   if ($2(".tgme_channel_info").length === 0 && $2(".tgme_widget_message").length === 0) {
@@ -104959,6 +105380,7 @@ function parseChannelPage(html3, channel) {
     const links = /* @__PURE__ */ new Set();
     const textNode = message.find(".tgme_widget_message_text.js-message_text").last().get(0);
     const text3 = textNode === void 0 ? "" : renderText2($2, textNode, links);
+    const formatted = textNode === void 0 ? "" : renderHtml($2, textNode);
     const media = [];
     message.find(".tgme_widget_message_photo_wrap").each((__, photo) => {
       media.push({ kind: "photo", url: backgroundUrl($2(photo).attr("style")), thumb: null });
@@ -104988,6 +105410,7 @@ function parseChannelPage(html3, channel) {
       url: `https://t.me/${channel}/${id}`,
       date: date5,
       text: text3,
+      html: formatted,
       media,
       links: [...links],
       forwardedFrom: forwarded.length === 0 ? null : forwarded.text().trim() || null,
@@ -105043,6 +105466,7 @@ function storePosts(store, source, posts) {
       url: post.url,
       posted_at: new Date(post.date).toISOString(),
       text: post.text,
+      html: post.html === "" ? null : post.html,
       media_json: JSON.stringify(post.media),
       links_json: JSON.stringify(post.links),
       fwd_from: post.forwardedFrom,
@@ -105552,6 +105976,11 @@ var Engine = class {
   async pipelineNow(signal) {
     const config2 = await this.config();
     let worked = false;
+    const written = this.store.approvedToPublish()[0];
+    if (written !== void 0) {
+      await this.publishApproved(written.id, signal);
+      worked = true;
+    }
     if (config2.schedule.pipelineEnabled && Date.now() >= this.pipelinePausedUntil) {
       const ctx = this.pipelineContext(config2, signal);
       if (!this.ownChannelLoaded) {
@@ -105573,6 +106002,9 @@ var Engine = class {
           rewriting = true;
           await this.draft(rewrite.storyId, signal, { instruction: rewrite.instruction, rewrite: true });
           this.rewriteQueue.shift();
+          worked = true;
+        } else if (this.store.approvedToDraft().length > 0) {
+          await this.completeApproved(this.store.approvedToDraft()[0].id, signal);
           worked = true;
         } else {
           const telegram = await this.readPostsThroughTelegram(config2, signal);
@@ -105597,7 +106029,7 @@ var Engine = class {
               );
               this.platform.changed();
             }
-          } else {
+          } else if (config2.editorial.reviewDrafts) {
             const next2 = this.store.nextCandidates(1)[0];
             if (next2 !== void 0) {
               await this.draft(next2.id, signal);
@@ -105667,7 +106099,10 @@ var Engine = class {
         ...failed ? { status: "failed" } : {}
       });
       this.log("error", "draft", `\u0427\u0435\u0440\u043D\u043E\u0432\u0438\u043A \u2116${storyId} \u043D\u0435 \u043F\u043E\u043B\u0443\u0447\u0438\u043B\u0441\u044F: ${errorMessage(cause)}`, storyId);
-      if (failed) {
+      if (failed && current.approved === 1) {
+        const updated = this.store.updateStory(storyId, { approved: 0 });
+        await this.bot.showProblem(updated, `\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043D\u0430\u043F\u0438\u0441\u0430\u0442\u044C \u043F\u043E\u0441\u0442 \u043F\u043E\u0441\u043B\u0435 \u0442\u0440\u0451\u0445 \u043F\u043E\u043F\u044B\u0442\u043E\u043A: ${truncate(errorMessage(cause), 200)}`).catch(() => void 0);
+      } else if (failed) {
         void this.notifyOwner(
           `\u26A0\uFE0F \u0427\u0435\u0440\u043D\u043E\u0432\u0438\u043A \u2116${storyId} \xAB${escapeHtml(truncate(story.title, 80))}\xBB \u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u0434\u0433\u043E\u0442\u043E\u0432\u0438\u0442\u044C \u043F\u043E\u0441\u043B\u0435 \u0442\u0440\u0451\u0445 \u043F\u043E\u043F\u044B\u0442\u043E\u043A: ${escapeHtml(truncate(errorMessage(cause), 200))}
 \u041A\u043E\u0433\u0434\u0430 \u043F\u0440\u0438\u0447\u0438\u043D\u0430 \u0443\u0441\u0442\u0440\u0430\u043D\u0435\u043D\u0430, \u0432\u0435\u0440\u043D\u0438\u0442\u0435 \u0435\u0433\u043E \u0432 \u0440\u0430\u0431\u043E\u0442\u0443: restore ${storyId}.`
@@ -105704,18 +106139,51 @@ var Engine = class {
   async deliverProposals(signal) {
     if (Date.now() < this.deliverNotBefore) return;
     if (this.botState === "conflict") return;
-    const cards = this.store.unsentSourceCards();
-    const pending = this.store.unsentProposals();
-    if (cards.length === 0 && pending.length === 0) return;
     const config2 = await this.config();
+    const simple = !config2.editorial.reviewDrafts;
+    const mode = simple ? "simple" : "review";
+    const switched = (this.store.getState("card_mode") ?? "review") !== mode;
+    const cards = this.store.unsentSourceCards(simple);
+    const pending = simple ? [] : this.store.unsentProposals();
+    const edits = this.bot.pendingEdits();
+    if (!switched && cards.length === 0 && pending.length === 0 && edits === 0) return;
     const api = this.api(config2);
     const owner = config2.telegram.ownerChatId;
     if (api === null || owner === null) return;
+    if (edits > 0 && !await this.bot.replayEdits(api)) {
+      this.deliverNotBefore = Date.now() + 6e4;
+      this.log("warn", "bot", "Telegram \u043D\u0435 \u043F\u0440\u0438\u043D\u044F\u043B \u0438\u0441\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u044F \u043A\u0430\u0440\u0442\u043E\u0447\u0435\u043A, \u043F\u043E\u0432\u0442\u043E\u0440\u044E \u0447\u0435\u0440\u0435\u0437 \u043C\u0438\u043D\u0443\u0442\u0443");
+      return;
+    }
+    if (switched) {
+      for (const listed of this.store.undecidedWithMessages()) {
+        if (signal.aborted) return;
+        const story = this.store.getStory(listed.id);
+        if (story === void 0 || story.approved !== 0 || !["candidate", "proposed", "failed"].includes(story.status)) continue;
+        if (story.status === "failed") {
+          await this.bot.showProblem(story, `\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043D\u0430\u043F\u0438\u0441\u0430\u0442\u044C \u043F\u043E\u0441\u0442: ${truncate(story.last_error ?? "\u043C\u043E\u0434\u0435\u043B\u044C \u043D\u0435 \u043E\u0442\u0432\u0435\u0442\u0438\u043B\u0430", 200)}`, !simple);
+          continue;
+        }
+        if (!await this.bot.takeAway(api, story)) {
+          this.deliverNotBefore = Date.now() + 6e4;
+          this.log("warn", "bot", "Telegram \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D: \u0441\u043C\u0435\u043D\u0443 \u0432\u0438\u0434\u0430 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0439 \u043F\u043E\u0432\u0442\u043E\u0440\u044E \u0447\u0435\u0440\u0435\u0437 \u043C\u0438\u043D\u0443\u0442\u0443");
+          return;
+        }
+        this.store.forgetMessages(story.id);
+      }
+      this.store.setState("card_mode", mode);
+      this.log("info", "bot", simple ? "\u0416\u0434\u0443\u0449\u0438\u0435 \u0440\u0435\u0448\u0435\u043D\u0438\u044F \u043D\u043E\u0432\u043E\u0441\u0442\u0438 \u043F\u0440\u0438\u0441\u044B\u043B\u0430\u044E \u0437\u0430\u043D\u043E\u0432\u043E: \u043F\u043E\u0441\u0442 \u0438 \u043A\u043D\u043E\u043F\u043A\u0438 \xAB\u041F\u0440\u0438\u043D\u044F\u0442\u044C\xBB, \xAB\u041E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C\xBB" : "\u0416\u0434\u0443\u0449\u0438\u0435 \u0440\u0435\u0448\u0435\u043D\u0438\u044F \u043D\u043E\u0432\u043E\u0441\u0442\u0438 \u043F\u0440\u0438\u0441\u044B\u043B\u0430\u044E \u0437\u0430\u043D\u043E\u0432\u043E: \u043E\u0440\u0438\u0433\u0438\u043D\u0430\u043B \u0438 \u043F\u043E\u0441\u0442 \u043D\u0430 \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0443");
+      return this.deliverProposals(signal);
+    }
     for (const listed of cards) {
       if (signal.aborted) return;
-      const story = this.store.getStory(listed.id);
+      let story = this.store.getStory(listed.id);
       if (story === void 0 || story.source_message_id !== null) continue;
       if (story.status !== "candidate" && !(story.status === "proposed" && story.proposal_message_ids === null)) continue;
+      if (simple) {
+        await this.takeStoryMedia(story, config2, signal).catch(() => void 0);
+        story = this.store.getStory(listed.id);
+      }
       try {
         await this.bot.sendSourceCard(api, owner, story, signal);
       } catch (cause) {
@@ -105749,8 +106217,74 @@ var Engine = class {
     if (story === void 0) throw new EngineError(`\u0421\u044E\u0436\u0435\u0442\u0430 \u2116${storyId} \u043D\u0435\u0442`);
     return story;
   }
+  /**
+   * "Принять" on the original post: the story is written in the channel's
+   * style (if it is not yet) and published, by the pipeline, ahead of other
+   * work. Its card shows the progress and then the outcome.
+   */
+  async approve(storyId) {
+    const story = this.requireStory(storyId);
+    if (story.status !== "candidate" && story.status !== "proposed" && story.status !== "failed") {
+      throw new EngineError(`\u0421\u044E\u0436\u0435\u0442 \u2116${storyId} \u0443\u0436\u0435 \u043D\u0435\u043B\u044C\u0437\u044F \u043E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u0442\u044C (\u0441\u0442\u0430\u0442\u0443\u0441: ${story.status})`);
+    }
+    if (story.approved === 1 && story.status !== "failed") return story;
+    if (story.status !== "proposed" && !(await this.config()).schedule.pipelineEnabled) {
+      throw new EngineError("\u041E\u0442\u0431\u043E\u0440 \u0438 \u0447\u0435\u0440\u043D\u043E\u0432\u0438\u043A\u0438 \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D\u044B \u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430\u0445, \u043F\u0438\u0441\u0430\u0442\u044C \u043F\u043E\u0441\u0442 \u043D\u0435\u043A\u043E\u043C\u0443. \u0412\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \u0438\u0445 \u0438 \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \u0435\u0449\u0451 \u0440\u0430\u0437.");
+    }
+    if (story.status === "failed") {
+      this.store.transition(storyId, ["failed"], "candidate");
+      this.store.updateStory(storyId, { attempts: 0, approved: 0 });
+    }
+    if (!this.store.acceptStory(storyId)) {
+      const now = this.requireStory(storyId);
+      if (now.approved === 1 && (now.status === "candidate" || now.status === "proposed")) return now;
+      throw new EngineError(`\u0421\u044E\u0436\u0435\u0442 \u2116${storyId} \u0443\u0436\u0435 \u043D\u0435\u043B\u044C\u0437\u044F \u043E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u0442\u044C (\u0441\u0442\u0430\u0442\u0443\u0441: ${now.status})`);
+    }
+    const updated = this.requireStory(storyId);
+    this.log("info", "decision", `\u041F\u0440\u0438\u043D\u044F\u0442\u043E \u2116${storyId}: \u043F\u0438\u0448\u0443 \u043F\u043E\u0441\u0442 \u0438 \u043F\u0443\u0431\u043B\u0438\u043A\u0443\u044E`, storyId);
+    await this.bot.showWorking(updated);
+    this.pipelineWaker.kick();
+    this.platform.changed();
+    return updated;
+  }
+  /**
+   * Writes the post of an accepted story if it is not written yet, then
+   * publishes it. A failed draft throws (the pipeline pauses and tries again,
+   * three times); a failed publication goes on the card. Returns the story as it ends up.
+   */
+  async completeApproved(storyId, signal) {
+    const story = this.store.getStory(storyId);
+    if (story?.approved === 1 && story.status === "candidate") await this.draft(storyId, signal);
+    const written = this.store.getStory(storyId);
+    if (written?.approved === 1 && written.status === "proposed") await this.publishApproved(storyId, signal);
+    return this.store.getStory(storyId);
+  }
+  /** Publishes an accepted story; a failure goes on its card with "Ещё раз" instead of looping. */
+  async publishApproved(storyId, signal) {
+    try {
+      await this.publish(storyId, signal);
+    } catch (cause) {
+      if (!this.store.releaseApproved(storyId, ["proposed"])) {
+        if (signal.aborted) throw cause;
+        return;
+      }
+      if (signal.aborted) {
+        const problem = "\u043F\u0443\u0431\u043B\u0438\u043A\u0430\u0446\u0438\u044F \u043F\u0440\u0435\u0440\u0432\u0430\u043B\u0430\u0441\u044C \u043F\u0440\u0438 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0435 \u0441\u0435\u0440\u0432\u0438\u0441\u0430. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043A\u0430\u043D\u0430\u043B: \u0435\u0441\u043B\u0438 \u043F\u043E\u0441\u0442\u0430 \u0442\u0430\u043C \u043D\u0435\u0442, \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u0415\u0449\u0451 \u0440\u0430\u0437\xBB";
+        const updated = this.store.updateStory(storyId, { last_error: `\u041D\u0435 \u043E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u043D\u043E: ${problem}` });
+        this.bot.rememberProblem(updated, problem);
+        void this.bot.showProblem(updated, problem).catch(() => void 0);
+        throw cause;
+      }
+      this.log("error", "decision", `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u0442\u044C \u2116${storyId}: ${errorMessage(cause)}`, storyId);
+      const reason = errorMessage(cause).replace(/^Не удалось опубликовать:\s*/u, "");
+      await this.bot.showProblem(this.requireStory(storyId), `\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u0442\u044C: ${truncate(reason, 300)}`);
+    }
+  }
   async decide(storyId, action, options = {}) {
     const story = this.requireStory(storyId);
+    if (action === "publish" && (!(await this.config()).editorial.reviewDrafts || story.status === "candidate" || story.status === "failed")) {
+      return this.approve(storyId);
+    }
     if (action === "reject") {
       if (!this.store.transition(storyId, ["proposed", "candidate", "failed"], "rejected")) {
         throw new EngineError(`\u0421\u044E\u0436\u0435\u0442 \u2116${storyId} \u0443\u0436\u0435 \u043D\u0435\u043B\u044C\u0437\u044F \u043E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C (\u0441\u0442\u0430\u0442\u0443\u0441: ${story.status})`);
@@ -105771,6 +106305,8 @@ var Engine = class {
         decided_at: null,
         decision_reason: null,
         manual: 1,
+        // Back to waiting for a decision: an earlier Принять does not carry over.
+        approved: 0,
         // The owner says it is worth a post of its own, so it no longer counts as a repeat.
         duplicate_of: null,
         // The old outcome line stays in the chat as it is. A story whose draft kept failing
@@ -105925,7 +106461,10 @@ var Engine = class {
         reason: MANUAL_REASON,
         attempts: 0,
         last_error: null,
-        duplicate_of: null
+        duplicate_of: null,
+        // An earlier outcome line ("не рассмотрено…") stays in the chat as it is; the story is no longer tied to it.
+        proposal_chat_id: null,
+        proposal_message_ids: null
       });
       this.log("info", "manual", `\u0421\u044E\u0436\u0435\u0442 \u2116${knownStory.id} \u043F\u043E\u0434\u043D\u044F\u0442 \u0432 \u043D\u0430\u0447\u0430\u043B\u043E \u043E\u0447\u0435\u0440\u0435\u0434\u0438 \u043F\u043E \u043F\u0435\u0440\u0435\u0441\u043B\u0430\u043D\u043D\u043E\u043C\u0443 \u043F\u043E\u0441\u0442\u0443`, knownStory.id);
       this.pipelineWaker.kick();
@@ -105983,6 +106522,7 @@ var Engine = class {
     return {
       id: story.id,
       status: story.status,
+      approved: story.approved === 1,
       title: story.title,
       summary: story.summary,
       score: story.score,
@@ -106103,7 +106643,8 @@ var Engine = class {
       pipeline: {
         enabled: config2.schedule.pipelineEnabled,
         lastError: runtime.pipelineLastError,
-        pausedUntil: runtime.pipelinePausedUntil > Date.now() ? new Date(runtime.pipelinePausedUntil).toISOString() : null
+        pausedUntil: runtime.pipelinePausedUntil > Date.now() ? new Date(runtime.pipelinePausedUntil).toISOString() : null,
+        reviewDrafts: config2.editorial.reviewDrafts
       },
       bot: { state: runtime.botState, username: runtime.botUsername, detail: runtime.botDetail },
       owner: {
@@ -106184,10 +106725,29 @@ var Engine = class {
     let expired = 0;
     for (const story of this.store.staleProposals(new Date(cutoff).toISOString(), 500)) {
       if (this.isRewriting(story.id)) continue;
-      if (!this.store.transition(story.id, ["proposed"], "filtered")) continue;
-      this.store.updateStory(story.id, { reason: `\u043D\u0435 \u0440\u0430\u0441\u0441\u043C\u043E\u0442\u0440\u0435\u043D\u043E \u0437\u0430 ${hours} \u0447${story.reason ? `; \u0431\u044B\u043B\u043E: ${story.reason}` : ""}` });
+      if (!this.store.expireUndecided(story.id, "proposed", `\u043D\u0435 \u0440\u0430\u0441\u0441\u043C\u043E\u0442\u0440\u0435\u043D\u043E \u0437\u0430 ${hours} \u0447${story.reason ? `; \u0431\u044B\u043B\u043E: ${story.reason}` : ""}`)) continue;
       await this.bot.afterExpiry(story, hours);
       expired += 1;
+    }
+    if (!config2.editorial.reviewDrafts) {
+      for (const story of this.store.staleCards(new Date(cutoff).toISOString(), 500)) {
+        if (!this.store.expireUndecided(story.id, "candidate", `\u043D\u0435 \u0440\u0430\u0441\u0441\u043C\u043E\u0442\u0440\u0435\u043D\u043E \u0437\u0430 ${hours} \u0447`)) continue;
+        await this.bot.afterExpiry(this.store.getStory(story.id), hours);
+        expired += 1;
+      }
+    }
+    for (const story of this.store.staleApproved(new Date(cutoff).toISOString(), 100)) {
+      if (!this.store.releaseApproved(story.id, ["candidate", "proposed"], new Date(cutoff).toISOString())) continue;
+      const why = config2.schedule.pipelineEnabled ? "" : ": \u043E\u0442\u0431\u043E\u0440 \u0438 \u0447\u0435\u0440\u043D\u043E\u0432\u0438\u043A\u0438 \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D\u044B \u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430\u0445";
+      this.log("warn", "decision", `\u041F\u0440\u0438\u043D\u044F\u0442\u043E\u0435 \u2116${story.id} \u043D\u0435 \u0432\u044B\u0448\u043B\u043E \u0437\u0430 ${hours} \u0447${why}`, story.id);
+      await this.bot.showProblem(this.requireStory(story.id), `\u043F\u043E\u0441\u0442 \u043D\u0435 \u0432\u044B\u0448\u0435\u043B \u0437\u0430 ${hours} \u0447 \u043F\u043E\u0441\u043B\u0435 \xAB\u041F\u0440\u0438\u043D\u044F\u0442\u044C\xBB${why}`);
+    }
+    for (const story of this.store.stuckPublishing(new Date(Date.now() - 30 * 6e4).toISOString())) {
+      if (!this.store.transition(story.id, ["publishing"], "proposed")) continue;
+      const problem = "\u043F\u0443\u0431\u043B\u0438\u043A\u0430\u0446\u0438\u044F \u043F\u0440\u0435\u0440\u0432\u0430\u043B\u0430\u0441\u044C \u043F\u0440\u0438 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0435 \u0441\u0435\u0440\u0432\u0438\u0441\u0430. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043A\u0430\u043D\u0430\u043B: \u0435\u0441\u043B\u0438 \u043F\u043E\u0441\u0442\u0430 \u0442\u0430\u043C \u043D\u0435\u0442, \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u0415\u0449\u0451 \u0440\u0430\u0437\xBB";
+      const updated = this.store.updateStory(story.id, { approved: 0, last_error: `\u041D\u0435 \u043E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u043D\u043E: ${problem}` });
+      this.log("warn", "decision", `\u2116${story.id}: \u043F\u0443\u0431\u043B\u0438\u043A\u0430\u0446\u0438\u044F \u043F\u0440\u0435\u0440\u0432\u0430\u043B\u0430\u0441\u044C, \u0436\u0434\u0443 \u0440\u0435\u0448\u0435\u043D\u0438\u044F \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430`, story.id);
+      await this.bot.showProblem(updated, problem);
     }
     if (expired > 0) {
       this.log("info", "expire", `\u0421\u0440\u043E\u043A \u0438\u0441\u0442\u0451\u043A \u0443 \u043F\u0440\u0435\u0434\u043B\u043E\u0436\u0435\u043D\u0438\u0439: ${expired}. \u041E\u043D\u0438 \u043F\u0435\u0440\u0435\u043D\u0435\u0441\u0435\u043D\u044B \u0432 \u043E\u0442\u0441\u0435\u0432.`);
@@ -106692,7 +107252,7 @@ var PLACEHOLDER_PATTERN = /^(PASTE_|MODEL_FOR_)|^@?(your_channel|first_source_ch
 
 // standalone-src/main.ts
 var STATUSES = ["candidate", "proposed", "publishing", "published", "rejected", "filtered", "own", "failed"];
-var HELP2 = `\u0420\u0435\u0434\u0430\u043A\u0446\u0438\u044F \u043D\u043E\u0432\u043E\u0441\u0442\u0435\u0439 \u2014 \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u044B\u0439 \u0437\u0430\u043F\u0443\u0441\u043A.
+var HELP = `\u0420\u0435\u0434\u0430\u043A\u0446\u0438\u044F \u043D\u043E\u0432\u043E\u0441\u0442\u0435\u0439 \u2014 \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u044B\u0439 \u0437\u0430\u043F\u0443\u0441\u043A.
 
 \u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u0438\u0435: node newsdesk.mjs <\u043A\u043E\u043C\u0430\u043D\u0434\u0430> [--config \u043F\u0443\u0442\u044C] [\u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B]
 
@@ -106822,7 +107382,7 @@ async function main() {
   }
   const args = parseArgs(process.argv.slice(2));
   if (args.command === "help" || args.command === "--help" || args.command === "-h") {
-    console.log(HELP2);
+    console.log(HELP);
     return 0;
   }
   if (args.command === "config" && args.rest[0] === "init") {
@@ -106985,7 +107545,8 @@ ${warnings.map((warning) => `  - ${warning}`).join("\n")}`);
       case "queue": {
         const status = args.rest[0] ?? "proposed";
         if (!STATUSES.includes(status)) throw new EngineError(`\u041D\u0435\u0442 \u0441\u0442\u0430\u0442\u0443\u0441\u0430 "${status}". \u0415\u0441\u0442\u044C: ${STATUSES.join(", ")}`);
-        const stories = engine.listStories({ statuses: [status], limit: 50 });
+        const waiting = args.rest[0] === void 0 && !(await engine.config()).editorial.reviewDrafts;
+        const stories = engine.listStories({ statuses: waiting ? ["candidate", "proposed"] : [status], limit: 50 });
         console.log(stories.length === 0 ? "\u041F\u0443\u0441\u0442\u043E" : stories.map(storyLine).join("\n"));
         return 0;
       }
@@ -107010,6 +107571,10 @@ ${source.text}`)
       }
       case "publish": {
         const story = await engine.decide(parseId(args.rest[0]), "publish", { signal: controller.signal });
+        if (story.status !== "published") {
+          console.log(`\u041F\u0440\u0438\u043D\u044F\u0442\u043E \u2116${story.id}. \u041F\u043E\u0441\u0442 \u043D\u0430\u043F\u0438\u0448\u0435\u0442 \u0438 \u043E\u043F\u0443\u0431\u043B\u0438\u043A\u0443\u0435\u0442 \u0437\u0430\u043F\u0443\u0449\u0435\u043D\u043D\u044B\u0439 \u0441\u0435\u0440\u0432\u0438\u0441 (newsdesk run); \u0438\u0442\u043E\u0433 \u2014 \u0432 \u0431\u043E\u0442\u0435 \u0438 \u0432 show ${story.id}`);
+          return 0;
+        }
         console.log(`\u041E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u043D\u043E: ${story.published_url ?? "(\u0431\u0435\u0437 \u0441\u0441\u044B\u043B\u043A\u0438)"}`);
         return 0;
       }
@@ -107157,7 +107722,7 @@ ${errorMessage(cause)}`);
       default:
         console.error(`\u041D\u0435\u0442 \u043A\u043E\u043C\u0430\u043D\u0434\u044B "${args.command}".
 
-${HELP2}`);
+${HELP}`);
         return 1;
     }
   } catch (cause) {

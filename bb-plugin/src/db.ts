@@ -110,6 +110,8 @@ export const MIGRATIONS: string[] = [
   `ALTER TABLE stories ADD COLUMN source_chat_id INTEGER`,
   `ALTER TABLE stories ADD COLUMN source_message_id INTEGER`,
   `ALTER TABLE posts ADD COLUMN media_checked_at TEXT`,
+  `ALTER TABLE posts ADD COLUMN html TEXT`,
+  `ALTER TABLE stories ADD COLUMN approved INTEGER NOT NULL DEFAULT 0`,
 ];
 
 /**
@@ -190,6 +192,8 @@ export interface StoryRow {
    */
   source_chat_id: number | null;
   source_message_id: number | null;
+  /** 1 once the owner pressed "Принять": the post is written in the channel's style and published. */
+  approved: number;
   created_at: string;
   updated_at: string;
 }
@@ -211,6 +215,8 @@ export interface PostRow {
   skip_reason: string | null;
   /** When the post's media was taken through the Telegram account (or that was tried); null if never. */
   media_checked_at: string | null;
+  /** The text with its formatting, as HTML the Bot API accepts; null when only plain text is known. */
+  html: string | null;
   created_at: string;
 }
 
@@ -314,14 +320,14 @@ export class Store {
   // ---- posts -------------------------------------------------------------
 
   /** Returns false when this post was already stored. */
-  insertPost(post: Omit<PostRow, "id" | "story_id" | "state" | "skip_reason" | "created_at" | "media_checked_at">): boolean {
+  insertPost(post: Omit<PostRow, "id" | "story_id" | "state" | "skip_reason" | "created_at" | "media_checked_at" | "html"> & { html?: string | null }): boolean {
     const info = this.db
       .prepare(
         `INSERT OR IGNORE INTO posts
-           (source_id, source_handle, msg_id, url, posted_at, text, media_json, links_json, fwd_from, fingerprint, created_at)
-         VALUES (@source_id, @source_handle, @msg_id, @url, @posted_at, @text, @media_json, @links_json, @fwd_from, @fingerprint, @created_at)`,
+           (source_id, source_handle, msg_id, url, posted_at, text, html, media_json, links_json, fwd_from, fingerprint, created_at)
+         VALUES (@source_id, @source_handle, @msg_id, @url, @posted_at, @text, @html, @media_json, @links_json, @fwd_from, @fingerprint, @created_at)`,
       )
-      .run({ ...post, created_at: nowIso() });
+      .run({ ...post, html: post.html ?? null, created_at: nowIso() });
     return Number(info.changes) > 0;
   }
   getPost(id: number): PostRow | undefined {
@@ -449,15 +455,20 @@ export class Store {
    * not been shown to the owner yet. A story drafted while Telegram was out of
    * reach still gets its original first, before its proposal goes out.
    */
-  unsentSourceCards(): StoryRow[] {
+  unsentSourceCards(includeManual = false): StoryRow[] {
+    // Hand-sent material gets its card as the bot's answer; here only when that is the only way it can get one.
     return this.db
       .prepare(
         `SELECT * FROM stories
-         WHERE manual = 0 AND source_message_id IS NULL
+         WHERE (manual = 0 OR ?) AND source_message_id IS NULL
            AND (status = 'candidate' OR (status = 'proposed' AND proposal_message_ids IS NULL))
          ORDER BY id ASC LIMIT 20`,
       )
-      .all() as StoryRow[];
+      .all(includeManual ? 1 : 0) as StoryRow[];
+  }
+  /** Records the bot's answer to hand-sent material as the story's card (0 reserves it while the answer is on its way). */
+  setSourceCard(id: number, chatId: number, messageId: number): void {
+    this.db.prepare(`UPDATE stories SET source_chat_id = ?, source_message_id = ?, updated_at = ? WHERE id = ?`).run(chatId, messageId, nowIso(), id);
   }
   /** New posts the web preview could not show at all, not yet read through the account. */
   postsNeedingTelegram(limit: number): PostRow[] {
@@ -468,8 +479,96 @@ export class Store {
       .all(limit) as PostRow[];
   }
   /** Fills in a post's text read through Telegram (it was empty on the web preview). */
-  setPostText(postId: number, text: string, linksJson: string, fingerprintValue: string): void {
-    this.db.prepare(`UPDATE posts SET text = ?, links_json = ?, fingerprint = ? WHERE id = ?`).run(text, linksJson, fingerprintValue, postId);
+  setPostText(postId: number, text: string, linksJson: string, fingerprintValue: string, html: string | null = null): void {
+    this.db.prepare(`UPDATE posts SET text = ?, html = ?, links_json = ?, fingerprint = ? WHERE id = ?`).run(text, html, linksJson, fingerprintValue, postId);
+  }
+  /** Stories the owner accepted that still need their post written, oldest decision first. */
+  approvedToDraft(): StoryRow[] {
+    return this.db.prepare(`SELECT * FROM stories WHERE status = 'candidate' AND approved = 1 ORDER BY updated_at ASC LIMIT 5`).all() as StoryRow[];
+  }
+  /** Accepted stories whose post is written and waits to go to the channel. */
+  approvedToPublish(): StoryRow[] {
+    return this.db.prepare(`SELECT * FROM stories WHERE status = 'proposed' AND approved = 1 ORDER BY updated_at ASC LIMIT 5`).all() as StoryRow[];
+  }
+  /**
+   * Stories waiting for Принять/Отклонить that nobody decided on before the
+   * cutoff: shown as a card, or never shown at all (Telegram refused the card,
+   * or the bot could not send while they waited).
+   */
+  staleCards(cutoffIso: string, limit: number): StoryRow[] {
+    return this.db
+      .prepare(`SELECT * FROM stories WHERE status = 'candidate' AND approved = 0 AND updated_at < ? ORDER BY updated_at ASC LIMIT ?`)
+      .all(cutoffIso, limit) as StoryRow[];
+  }
+  /**
+   * Undecided stories that have messages in the owner's chat (a card, or a
+   * proposal), or whose card Telegram refused (0; a hand-sent story's 0 is
+   * its answer still on the way and is left alone).
+   */
+  undecidedWithMessages(): StoryRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM stories
+         WHERE status IN ('candidate', 'proposed', 'failed') AND approved = 0
+           AND (source_message_id > 0 OR (source_message_id = 0 AND manual = 0) OR proposal_message_ids IS NOT NULL)
+         ORDER BY id ASC`,
+      )
+      .all() as StoryRow[];
+  }
+  /** Forgets a story's card if it is still this message; false if a newer card or a decision came meanwhile. */
+  forgetCard(id: number, messageId: number | null): boolean {
+    const info = this.db
+      .prepare(`UPDATE stories SET source_chat_id = NULL, source_message_id = NULL, updated_at = ? WHERE id = ? AND source_message_id IS ?`)
+      .run(nowIso(), id, messageId);
+    return Number(info.changes) > 0;
+  }
+  /**
+   * Takes back an acceptance that did not lead to a publication. Only while
+   * the story still waits for it (and, with a cutoff, had no news since):
+   * never for a story published, turned down or written a moment ago.
+   */
+  releaseApproved(id: number, statuses: StoryStatus[], cutoffIso: string | null = null): boolean {
+    const marks = statuses.map(() => "?").join(", ");
+    const info = this.db
+      .prepare(
+        `UPDATE stories SET approved = 0, updated_at = ? WHERE id = ? AND approved = 1 AND status IN (${marks}) AND (? IS NULL OR updated_at < ?)`,
+      )
+      .run(nowIso(), id, ...statuses, cutoffIso, cutoffIso);
+    return Number(info.changes) > 0;
+  }
+  /** Stories left "publishing" by a stop that gave the service no chance to clean up. */
+  stuckPublishing(cutoffIso: string): StoryRow[] {
+    return this.db.prepare(`SELECT * FROM stories WHERE status = 'publishing' AND updated_at < ? ORDER BY id ASC LIMIT 50`).all(cutoffIso) as StoryRow[];
+  }
+  /** Forgets a waiting story's messages so it is sent again; false if it was decided or accepted meanwhile. */
+  forgetMessages(id: number): boolean {
+    const info = this.db
+      .prepare(
+        `UPDATE stories SET proposal_chat_id = NULL, proposal_message_ids = NULL, source_chat_id = NULL, source_message_id = NULL, updated_at = ?
+         WHERE id = ? AND status IN ('candidate', 'proposed', 'failed') AND approved = 0`,
+      )
+      .run(nowIso(), id);
+    return Number(info.changes) > 0;
+  }
+  /** Accepted stories that still have not gone out by the cutoff (the model kept failing, or the pipeline is off). */
+  staleApproved(cutoffIso: string, limit: number): StoryRow[] {
+    return this.db
+      .prepare(`SELECT * FROM stories WHERE status IN ('candidate', 'proposed') AND approved = 1 AND updated_at < ? ORDER BY updated_at ASC LIMIT ?`)
+      .all(cutoffIso, limit) as StoryRow[];
+  }
+  /** Marks a waiting story as accepted, unless it was decided or expired meanwhile. Returns false then. */
+  acceptStory(id: number): boolean {
+    const info = this.db
+      .prepare(`UPDATE stories SET approved = 1, last_error = NULL, updated_at = ? WHERE id = ? AND status IN ('candidate', 'proposed') AND approved = 0`)
+      .run(nowIso(), id);
+    return Number(info.changes) > 0;
+  }
+  /** Moves an undecided story to the filtered list; false if it was accepted or decided meanwhile. */
+  expireUndecided(id: number, from: "candidate" | "proposed", reason: string): boolean {
+    const info = this.db
+      .prepare(`UPDATE stories SET status = 'filtered', reason = ?, updated_at = ? WHERE id = ? AND status = ? AND approved = 0`)
+      .run(reason, nowIso(), id, from);
+    return Number(info.changes) > 0;
   }
   /** Replaces a post's media with what the Telegram account delivered, or only marks that it was tried. */
   setPostMedia(postId: number, mediaJson: string | null): void {
@@ -502,7 +601,7 @@ export class Store {
   /** Proposals that have waited longer than the cutoff, oldest first. */
   staleProposals(cutoffIso: string, limit: number): StoryRow[] {
     return this.db
-      .prepare(`SELECT * FROM stories WHERE status = 'proposed' AND updated_at < ? ORDER BY updated_at ASC LIMIT ?`)
+      .prepare(`SELECT * FROM stories WHERE status = 'proposed' AND approved = 0 AND updated_at < ? ORDER BY updated_at ASC LIMIT ?`)
       .all(cutoffIso, limit) as StoryRow[];
   }
   unsentProposals(): StoryRow[] {

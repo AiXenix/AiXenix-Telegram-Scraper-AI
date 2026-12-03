@@ -67,6 +67,12 @@ export const configSchema = z
          * fit channelProfile or scores below minScore.
          */
         proposeAll: z.boolean(),
+        /**
+         * false (default): the bot shows the source post as it is, with Принять and Отклонить;
+         * Принять writes it in the channel's style and publishes it at once. true: the bot also
+         * sends the written draft for review (Разместить, Другой вариант, Править) before publishing.
+         */
+        reviewDrafts: z.boolean(),
         /** Drop posts explicitly marked as advertising (#реклама, erid). */
         skipAds: z.boolean(),
         /** With proposeAll off: stories scoring below this (0-100) go to the filtered list. */
@@ -165,6 +171,7 @@ export const DEFAULT_CONFIG: Config = {
     styleGuide: DEFAULT_STYLE_GUIDE,
     footer: "",
     proposeAll: true,
+    reviewDrafts: false,
     skipAds: true,
     minScore: 60,
     minTextLength: 15,

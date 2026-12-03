@@ -214,7 +214,7 @@ before(async () => {
     sources: ["@alpha", "@beta"],
     schedule: { pollMinutes: 1 },
     // This scenario covers the mode that also judges relevance; the propose-everything mode has its own test file.
-    editorial: { proposeAll: false, footer: "@MyChannel" },
+    editorial: { proposeAll: false, footer: "@MyChannel", reviewDrafts: true },
   });
   // Starting points before the posts in the fake channels, so the first round collects them.
   store.addSource("alpha", "Канал alpha", 100);

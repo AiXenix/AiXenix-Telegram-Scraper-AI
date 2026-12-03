@@ -22,6 +22,11 @@ export class MediaError extends Error {
   }
 }
 
+/** Downloads a photo for upload (Telegram itself often cannot fetch a picture from the web preview's address). */
+export function downloadPhoto(httpFetch: typeof fetch, url: string, signal?: AbortSignal): Promise<Uint8Array> {
+  return download(httpFetch, url, MAX_PHOTO_BYTES, signal);
+}
+
 async function download(httpFetch: typeof fetch, url: string, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array> {
   const timeout = AbortSignal.timeout(120_000);
   let response: Response;

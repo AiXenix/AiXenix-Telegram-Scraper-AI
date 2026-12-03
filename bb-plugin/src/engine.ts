@@ -105,6 +105,8 @@ export interface StorySourceView {
 export interface StoryView {
   id: number;
   status: StoryStatus;
+  /** The owner pressed Принять: the post is being written and published. */
+  approved: boolean;
   title: string;
   summary: string;
   score: number | null;
@@ -132,7 +134,8 @@ export interface Overview {
   newPosts: number;
   sources: { total: number; enabled: number; failing: number };
   collector: { enabled: boolean; lastRunAt: string | null; pollMinutes: number };
-  pipeline: { enabled: boolean; lastError: string | null; pausedUntil: string | null };
+  /** reviewDrafts: the written post is sent for review before publishing (else Принять publishes at once). */
+  pipeline: { enabled: boolean; lastError: string | null; pausedUntil: string | null; reviewDrafts: boolean };
   bot: { state: BotState; username: string | null; detail: string | null };
   owner: { paired: boolean; pairingCode: string | null };
   channel: string;
@@ -624,6 +627,13 @@ export class Engine {
   private async pipelineNow(signal: AbortSignal): Promise<boolean> {
     const config = await this.config();
     let worked = false;
+    // An accepted post that is already written only has to be sent: that needs no model, so it
+    // waits neither for a pause after model errors nor for the pipeline switch.
+    const written = this.store.approvedToPublish()[0];
+    if (written !== undefined) {
+      await this.publishApproved(written.id, signal);
+      worked = true;
+    }
     if (config.schedule.pipelineEnabled && Date.now() >= this.pipelinePausedUntil) {
       const ctx = this.pipelineContext(config, signal);
       // Before the first triage the memory must hold what is already on the
@@ -647,6 +657,10 @@ export class Engine {
           rewriting = true;
           await this.draft(rewrite.storyId, signal, { instruction: rewrite.instruction, rewrite: true });
           this.rewriteQueue.shift();
+          worked = true;
+        } else if (this.store.approvedToDraft().length > 0) {
+          // The owner pressed Принять: write the post and publish it, ahead of anything else.
+          await this.completeApproved((this.store.approvedToDraft()[0] as StoryRow).id, signal);
           worked = true;
         } else {
           // Posts that only Telegram can show are read through the account first; the unread ones
@@ -676,8 +690,8 @@ export class Engine {
               );
               this.platform.changed();
             }
-          } else {
-            // No quota: every story that passed the filter gets its draft at once; the owner decides.
+          } else if (config.editorial.reviewDrafts) {
+            // Review mode, no quota: every story that passed the filter gets its draft at once; the owner decides.
             const next = this.store.nextCandidates(1)[0];
             if (next !== undefined) {
               await this.draft(next.id, signal);
@@ -755,7 +769,12 @@ export class Engine {
         ...(failed ? { status: "failed" as StoryStatus } : {}),
       });
       this.log("error", "draft", `Черновик №${storyId} не получился: ${errorMessage(cause)}`, storyId);
-      if (failed) {
+      if (failed && current.approved === 1) {
+        // Accepted from its card: the card says what went wrong and offers to try again.
+        const updated = this.store.updateStory(storyId, { approved: 0 });
+        // Awaited: a replay of the older "⏳" in this same step must not land after it.
+        await this.bot.showProblem(updated, `не удалось написать пост после трёх попыток: ${truncate(errorMessage(cause), 200)}`).catch(() => undefined);
+      } else if (failed) {
         void this.notifyOwner(
           `⚠️ Черновик №${storyId} «${escapeHtml(truncate(story.title, 80))}» не удалось подготовить после трёх попыток: ${escapeHtml(truncate(errorMessage(cause), 200))}\nКогда причина устранена, верните его в работу: restore ${storyId}.`,
         );
@@ -797,26 +816,69 @@ export class Engine {
     if (Date.now() < this.deliverNotBefore) return;
     // Another program is polling this bot: it would receive the button presses, so do not send anything.
     if (this.botState === "conflict") return;
-    const cards = this.store.unsentSourceCards();
-    const pending = this.store.unsentProposals();
-    if (cards.length === 0 && pending.length === 0) return;
     const config = await this.config();
+    const simple = !config.editorial.reviewDrafts;
+    // Which buttons the messages in the chat carry. Before 1.3.0 every card was of the review kind.
+    const mode = simple ? "simple" : "review";
+    const switched = (this.store.getState<string>("card_mode") ?? "review") !== mode;
+    const cards = this.store.unsentSourceCards(simple);
+    const pending = simple ? [] : this.store.unsentProposals();
+    const edits = this.bot.pendingEdits();
+    if (!switched && cards.length === 0 && pending.length === 0 && edits === 0) return;
     const api = this.api(config);
     const owner = config.telegram.ownerChatId;
     if (api === null || owner === null) return;
+    // Card edits Telegram could not take earlier (⚠️, ✅, ⌛) are made first, so no card stays wrong.
+    if (edits > 0 && !(await this.bot.replayEdits(api))) {
+      this.deliverNotBefore = Date.now() + 60_000;
+      this.log("warn", "bot", "Telegram не принял исправления карточек, повторю через минуту");
+      return;
+    }
+    if (switched) {
+      // The mode changed (or the service was updated): every story still waiting has messages with
+      // the other kind of buttons. They go, and each story is sent again the new way: one post with
+      // Принять/Отклонить, or the original and then the draft for review.
+      for (const listed of this.store.undecidedWithMessages()) {
+        if (signal.aborted) return;
+        // Read again: the owner may be deciding on it right now.
+        const story = this.store.getStory(listed.id);
+        if (story === undefined || story.approved !== 0 || !["candidate", "proposed", "failed"].includes(story.status)) continue;
+        if (story.status === "failed") {
+          // Nothing will send it again: its message stays and offers "Ещё раз" (with review: write the draft again for review).
+          await this.bot.showProblem(story, `не удалось написать пост: ${truncate(story.last_error ?? "модель не ответила", 200)}`, !simple);
+          continue;
+        }
+        if (!(await this.bot.takeAway(api, story))) {
+          // Telegram is out of reach: keep every message id and try the whole switch again in a minute.
+          this.deliverNotBefore = Date.now() + 60_000;
+          this.log("warn", "bot", "Telegram недоступен: смену вида сообщений повторю через минуту");
+          return;
+        }
+        this.store.forgetMessages(story.id);
+      }
+      this.store.setState("card_mode", mode);
+      this.log("info", "bot", simple ? "Ждущие решения новости присылаю заново: пост и кнопки «Принять», «Отклонить»" : "Ждущие решения новости присылаю заново: оригинал и пост на проверку");
+      return this.deliverProposals(signal);
+    }
     // The original news goes first, the moment a story passes the filter; its draft follows as a reply.
     // Each story is read again just before sending: the owner may have decided on it meanwhile.
     for (const listed of cards) {
       if (signal.aborted) return;
-      const story = this.store.getStory(listed.id);
+      let story = this.store.getStory(listed.id);
       if (story === undefined || story.source_message_id !== null) continue;
       if (story.status !== "candidate" && !(story.status === "proposed" && story.proposal_message_ids === null)) continue;
+      if (simple) {
+        // The card is the post itself: its photo or video should be there, taken through the account if needed.
+        await this.takeStoryMedia(story, config, signal).catch(() => undefined);
+        story = this.store.getStory(listed.id) as StoryRow;
+      }
       try {
         await this.bot.sendSourceCard(api, owner, story, signal);
       } catch (cause) {
         if (signal.aborted) return;
         if (cause instanceof TelegramError && cause.code === 400) {
-          // Telegram will not take this card (odd text, broken link): skip it, the draft still comes.
+          // Telegram will not take this card even plain: skip it. With review the draft still comes;
+          // without it the story waits unseen and expires like any undecided one.
           this.store.updateStory(story.id, { source_chat_id: owner, source_message_id: 0 });
           this.log("warn", "bot", `Не удалось показать исходную новость №${story.id}: ${errorMessage(cause)}`, story.id);
           continue;
@@ -847,12 +909,89 @@ export class Engine {
     return story;
   }
 
+  /**
+   * "Принять" on the original post: the story is written in the channel's
+   * style (if it is not yet) and published, by the pipeline, ahead of other
+   * work. Its card shows the progress and then the outcome.
+   */
+  async approve(storyId: number): Promise<StoryRow> {
+    const story = this.requireStory(storyId);
+    if (story.status !== "candidate" && story.status !== "proposed" && story.status !== "failed") {
+      throw new EngineError(`Сюжет №${storyId} уже нельзя опубликовать (статус: ${story.status})`);
+    }
+    if (story.approved === 1 && story.status !== "failed") return story;
+    if (story.status !== "proposed" && !(await this.config()).schedule.pipelineEnabled) {
+      // Nobody would write the post: say so and keep the buttons, instead of a card that waits forever.
+      throw new EngineError("Отбор и черновики выключены в настройках, писать пост некому. Включите их и нажмите ещё раз.");
+    }
+    if (story.status === "failed") {
+      this.store.transition(storyId, ["failed"], "candidate");
+      this.store.updateStory(storyId, { attempts: 0, approved: 0 });
+    }
+    // Only a story still waiting can be accepted: not one turned down or expired a moment ago.
+    if (!this.store.acceptStory(storyId)) {
+      const now = this.requireStory(storyId);
+      if (now.approved === 1 && (now.status === "candidate" || now.status === "proposed")) return now;
+      throw new EngineError(`Сюжет №${storyId} уже нельзя опубликовать (статус: ${now.status})`);
+    }
+    const updated = this.requireStory(storyId);
+    this.log("info", "decision", `Принято №${storyId}: пишу пост и публикую`, storyId);
+    await this.bot.showWorking(updated);
+    this.pipelineWaker.kick();
+    this.platform.changed();
+    return updated;
+  }
+
+  /**
+   * Writes the post of an accepted story if it is not written yet, then
+   * publishes it. A failed draft throws (the pipeline pauses and tries again,
+   * three times); a failed publication goes on the card. Returns the story as it ends up.
+   */
+  async completeApproved(storyId: number, signal: AbortSignal): Promise<StoryRow | undefined> {
+    const story = this.store.getStory(storyId);
+    if (story?.approved === 1 && story.status === "candidate") await this.draft(storyId, signal);
+    const written = this.store.getStory(storyId);
+    if (written?.approved === 1 && written.status === "proposed") await this.publishApproved(storyId, signal);
+    return this.store.getStory(storyId);
+  }
+
+  /** Publishes an accepted story; a failure goes on its card with "Ещё раз" instead of looping. */
+  private async publishApproved(storyId: number, signal: AbortSignal): Promise<void> {
+    try {
+      await this.publish(storyId, signal);
+    } catch (cause) {
+      // Only a story still waiting for this publication is given back to the owner; one published,
+      // turned down or taken by another run meanwhile keeps its card as it is.
+      if (!this.store.releaseApproved(storyId, ["proposed"])) {
+        if (signal.aborted) throw cause;
+        return;
+      }
+      if (signal.aborted) {
+        // Stopped while sending: the post may already be on the channel. It is not sent again by
+        // itself after the restart; the card asks the owner to check and offers "Ещё раз".
+        const problem = "публикация прервалась при остановке сервиса. Проверьте канал: если поста там нет, нажмите «Ещё раз»";
+        const updated = this.store.updateStory(storyId, { last_error: `Не опубликовано: ${problem}` });
+        // Written down first, so it is shown after the restart even if the edit does not make it before the stop.
+        this.bot.rememberProblem(updated, problem);
+        void this.bot.showProblem(updated, problem).catch(() => undefined);
+        throw cause;
+      }
+      this.log("error", "decision", `Не удалось опубликовать №${storyId}: ${errorMessage(cause)}`, storyId);
+      const reason = errorMessage(cause).replace(/^Не удалось опубликовать:\s*/u, "");
+      await this.bot.showProblem(this.requireStory(storyId), `не удалось опубликовать: ${truncate(reason, 300)}`);
+    }
+  }
+
   async decide(
     storyId: number,
     action: DecisionAction,
     options: { reason?: string | null; instruction?: string | null; signal?: AbortSignal } = {},
   ): Promise<StoryRow> {
     const story = this.requireStory(storyId);
+    // Without draft review "publish" is Принять on the card; a story with no draft yet is accepted the same way in either mode.
+    if (action === "publish" && (!(await this.config()).editorial.reviewDrafts || story.status === "candidate" || story.status === "failed")) {
+      return this.approve(storyId);
+    }
     if (action === "reject") {
       if (!this.store.transition(storyId, ["proposed", "candidate", "failed"], "rejected")) {
         throw new EngineError(`Сюжет №${storyId} уже нельзя отклонить (статус: ${story.status})`);
@@ -873,6 +1012,8 @@ export class Engine {
         decided_at: null,
         decision_reason: null,
         manual: 1,
+        // Back to waiting for a decision: an earlier Принять does not carry over.
+        approved: 0,
         // The owner says it is worth a post of its own, so it no longer counts as a repeat.
         duplicate_of: null,
         // The old outcome line stays in the chat as it is. A story whose draft kept failing
@@ -1064,6 +1205,9 @@ export class Engine {
         attempts: 0,
         last_error: null,
         duplicate_of: null,
+        // An earlier outcome line ("не рассмотрено…") stays in the chat as it is; the story is no longer tied to it.
+        proposal_chat_id: null,
+        proposal_message_ids: null,
       });
       this.log("info", "manual", `Сюжет №${knownStory.id} поднят в начало очереди по пересланному посту`, knownStory.id);
       this.pipelineWaker.kick();
@@ -1123,6 +1267,7 @@ export class Engine {
     return {
       id: story.id,
       status: story.status,
+      approved: story.approved === 1,
       title: story.title,
       summary: story.summary,
       score: story.score,
@@ -1273,6 +1418,7 @@ export class Engine {
         enabled: config.schedule.pipelineEnabled,
         lastError: runtime.pipelineLastError,
         pausedUntil: runtime.pipelinePausedUntil > Date.now() ? new Date(runtime.pipelinePausedUntil).toISOString() : null,
+        reviewDrafts: config.editorial.reviewDrafts,
       },
       bot: { state: runtime.botState, username: runtime.botUsername, detail: runtime.botDetail },
       owner: {
@@ -1366,10 +1512,35 @@ export class Engine {
     // Oldest first and without a cap on how many wait: with no daily quota the queue can grow long.
     for (const story of this.store.staleProposals(new Date(cutoff).toISOString(), 500)) {
       if (this.isRewriting(story.id)) continue;
-      if (!this.store.transition(story.id, ["proposed"], "filtered")) continue;
-      this.store.updateStory(story.id, { reason: `не рассмотрено за ${hours} ч${story.reason ? `; было: ${story.reason}` : ""}` });
+      if (!this.store.expireUndecided(story.id, "proposed", `не рассмотрено за ${hours} ч${story.reason ? `; было: ${story.reason}` : ""}`)) continue;
       await this.bot.afterExpiry(story, hours);
       expired += 1;
+    }
+    if (!config.editorial.reviewDrafts) {
+      // Without draft review a story waits for the decision as its post with buttons (or, if Telegram
+      // refused that message, with no message at all); it expires the same way.
+      for (const story of this.store.staleCards(new Date(cutoff).toISOString(), 500)) {
+        if (!this.store.expireUndecided(story.id, "candidate", `не рассмотрено за ${hours} ч`)) continue;
+        await this.bot.afterExpiry(this.store.getStory(story.id) as StoryRow, hours);
+        expired += 1;
+      }
+    }
+    // Accepted, but still not out after the same time: the card says so and offers to try again.
+    for (const story of this.store.staleApproved(new Date(cutoff).toISOString(), 100)) {
+      // Only if nothing happened to it since the list was read (written, published, turned down).
+      if (!this.store.releaseApproved(story.id, ["candidate", "proposed"], new Date(cutoff).toISOString())) continue;
+      const why = config.schedule.pipelineEnabled ? "" : ": отбор и черновики выключены в настройках";
+      this.log("warn", "decision", `Принятое №${story.id} не вышло за ${hours} ч${why}`, story.id);
+      await this.bot.showProblem(this.requireStory(story.id), `пост не вышел за ${hours} ч после «Принять»${why}`);
+    }
+    // A publication cut off by a hard stop (no time to clean up) leaves the story "publishing". No real
+    // sending takes half an hour: it goes back to waiting, and the card asks to check the channel first.
+    for (const story of this.store.stuckPublishing(new Date(Date.now() - 30 * 60_000).toISOString())) {
+      if (!this.store.transition(story.id, ["publishing"], "proposed")) continue;
+      const problem = "публикация прервалась при остановке сервиса. Проверьте канал: если поста там нет, нажмите «Ещё раз»";
+      const updated = this.store.updateStory(story.id, { approved: 0, last_error: `Не опубликовано: ${problem}` });
+      this.log("warn", "decision", `№${story.id}: публикация прервалась, жду решения владельца`, story.id);
+      await this.bot.showProblem(updated, problem);
     }
     if (expired > 0) {
       this.log("info", "expire", `Срок истёк у предложений: ${expired}. Они перенесены в отсев.`);

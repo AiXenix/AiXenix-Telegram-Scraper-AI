@@ -40,6 +40,7 @@ function storePosts(store: Store, source: SourceRow, posts: TmePost[]): number {
       url: post.url,
       posted_at: new Date(post.date).toISOString(),
       text: post.text,
+      html: post.html === "" ? null : post.html,
       media_json: JSON.stringify(post.media),
       links_json: JSON.stringify(post.links),
       fwd_from: post.forwardedFrom,

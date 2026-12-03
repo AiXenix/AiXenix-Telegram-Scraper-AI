@@ -80,6 +80,8 @@ before(async () => {
   config = resolveConfig({
     telegram: { botToken: "TEST", channel: "@test_channel", apiBase: mock.url, ownerChatId: OWNER },
     sources: ["@chanone", "@chantwo"],
+    // This file covers proposing and repeats in the review mode; the original-only cards have their own file.
+    editorial: { reviewDrafts: true },
   });
   engine = new Engine({
     store,

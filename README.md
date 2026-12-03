@@ -3,8 +3,8 @@
 # AiXenix Telegram Scraper AI
 
 **An AI news desk for your Telegram channel.**
-It watches public channels, drops repeats of news you already have, drafts posts in your channel's voice
-and publishes them only after you press **Publish** in a Telegram bot.
+It watches public channels, drops repeats of news you already have, shows you each new post as it is
+with **Accept** and **Reject**, and on **Accept** rewrites it in your channel's voice and publishes it.
 
 [![CI](https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/AiXenix/AiXenix-Telegram-Scraper-AI/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -14,9 +14,9 @@ and publishes them only after you press **Publish** in a Telegram bot.
 
 **English** · [Русский](README.ru.md)
 
-<img src="docs/images/telegram-flow.png" alt="A proposal in the Telegram bot with Publish, Reject, Another variant and Edit buttons; after a decision only a one-line outcome stays" width="860">
+<img src="docs/images/telegram-flow.png" alt="Source posts in the Telegram bot, each with Accept and Reject buttons; after a decision the same message shows the outcome" width="860">
 
-<sub>How the bot talks to you. The messages and buttons were produced by the service itself; the chat is drawn as a mock-up.</sub>
+<sub>How the bot talks to you: the messages and buttons follow what the service sends; the chat is drawn as a mock-up.</sub>
 
 </div>
 
@@ -49,10 +49,11 @@ and publishes them only after you press **Publish** in a Telegram bot.
 | **Does not judge your taste** | By default every new news hook is proposed: the models only look for repeats. Besides repeats, only stale, empty or very short posts, posts marked as advertising and reposts of your own channel are skipped. A stricter mode that also filters by topic and score is one switch away. |
 | **All photos and videos** | Optional: with a Telegram account connected, every photo and video of an album, large videos, GIFs and files come from Telegram itself, as in a Telethon script. Without it, media comes from the channel's web preview. |
 | **Writes in your voice** | Drafts follow your style guide and the latest posts of your channel, keep the source's links and facts, and add your signature. |
-| **The original at once** | The moment a news hook passes the filter, the bot sends you the original post (source, text, link with its picture) with a **❌ Reject** button, before any model writes a word. There is no daily limit: everything new arrives as it appears. |
-| **You decide** | The draft follows as a reply to the original, exactly as it will be published, with **✅ Publish**, **❌ Reject**, **🔁 Another variant** and **✏️ Edit** buttons. |
-| **A clean chat** | After a decision the original, the preview and the buttons are deleted; one line with the outcome remains. |
-| **Hand-picked posts** | Forward any post to the bot and it is drafted out of turn. If it is already on your channel, the bot says so. |
+| **The post as it is** | The moment a news hook passes the filter, the bot sends you the source post itself: its text with its formatting, its photo or video, a link to the source, and **✅ Принять** (Accept) and **❌ Отклонить** (Reject) on the same message. No model rewrites anything before you decide. There is no daily limit: everything new arrives as it appears. |
+| **Accept publishes** | **Accept** has the writer model rewrite the post in your channel's voice, with its media and your signature, and publishes it to the channel at once. |
+| **One message per news** | That same message then turns into the outcome: `✅ Размещено` with a link, or `❌ Отклонено`. Nothing else piles up in the chat. |
+| **Review the text first (optional)** | Turn on `reviewDrafts` and the bot also sends the written post for review, with **Publish**, **Reject**, **Another variant** and **Edit**, before anything goes out. |
+| **Hand-picked posts** | Forward any post to the bot and it answers with the same two buttons. If it is already on your channel, the bot says so. |
 | **Admin page** | Queue, sources, history, filtered list with reasons, settings and status, all in one page (bb plugin). |
 | **Two ways to run** | As a plugin inside [bb](https://getbb.app) or as one standalone Node.js file. Both use the same code and the same config file. |
 
@@ -65,21 +66,20 @@ flowchart LR
     P --> F["Filter model<br/>repeat of a known news hook?"]
     M[("Memory<br/>published · proposed · rejected<br/>posts of your channel")] --- F
     F -->|"repeat"| X["Filtered list<br/>with the reason"]
-    F -->|"new"| O["Telegram bot<br/>original news + ❌ Reject"]
-    O --> W["Writer model<br/>draft in your channel's voice"]
-    W --> B["Telegram bot<br/>preview + buttons,<br/>a reply to the original"]
-    B -->|"✅ Publish"| CH["Your channel"]
-    B -->|"❌ Reject"| M
+    F -->|"new"| O["Telegram bot<br/>the source post as it is<br/>✅ Accept · ❌ Reject"]
+    O -->|"✅ Accept"| W["Writer model<br/>post in your channel's voice"]
+    W --> CH["Your channel"]
+    O -->|"❌ Reject"| M
     CH --> M
 ```
 
 1. **Collect.** Each source is read through its public web preview (`t.me/s/<channel>`); reading needs no Telegram account. An optional account brings the full media (see [Photos and videos](#photos-and-videos-connect-a-telegram-account-optional)).
 2. **Cheap checks.** Posts older than `maxAgeHours`, posts with no text, very short posts without media and posts marked as advertising are skipped without a model call. A post whose text is identical to one already seen is recorded as its repeat.
 3. **Repeat check.** Up to 10 posts at a time go to the filter model together with the titles of recent stories (published, proposed, rejected and the posts of your own channel) and the closest look-alikes by shared words and links. The model answers "repeat of story N" or "new". Repeats go to the filtered list with a line saying what they repeat.
-4. **The original, at once.** As soon as a post is found to be a new news hook, the bot sends you the original: the source, the title, the post's text and a link to it with its picture, plus a **❌ Reject** button. Turn it down here and no draft is written.
-5. **Draft.** The writer model gets your style guide, up to six recent posts of your channel as examples and up to four source posts about the story, and writes one post within Telegram's limits (1024 characters under a photo or video).
-6. **Proposal.** The bot sends the post with its media as a reply to the original, then a message with buttons. Every story is drafted as soon as it comes; there is no daily quota.
-7. **Decision.** **Publish** posts to your channel and remembers it; **Reject** asks for an optional reason; both leave one outcome line in the chat. A proposal nobody decided on within 48 hours moves to the filtered list.
+4. **The post, at once.** As soon as a post is found to be a new news hook, the bot sends it to you as it is in its channel: its text with bold, links and quotes, its photo or video under the text when the text fits a caption (otherwise the text with a preview of the post), a link to the source and the story number. **✅ Принять** and **❌ Отклонить** are on that message.
+5. **Accept.** The message changes to `⏳ writing the post and publishing`. The writer model gets your style guide, up to six recent posts of your channel as examples and up to four source posts about the story, and writes one post within Telegram's limits (1024 characters under a photo or video). It is published to your channel with the post's media, and the message changes to `✅ Размещено №N: «…» открыть`. If writing or publishing fails, the message says why and offers **🔁 Ещё раз** (try again).
+6. **Reject.** Nothing is written or published; the message changes to `❌ Отклонено №N: «…»` with optional reason buttons. A post nobody decided on within 48 hours moves to the filtered list, and its message says so.
+7. **With `reviewDrafts` on**, every story is drafted as soon as it passes the filter, and the bot sends the draft as a reply to the original, exactly as it will be published, with **✅ Publish**, **❌ Reject**, **🔁 Another variant** and **✏️ Edit**. After a decision the original, the preview and the buttons are deleted and one outcome line stays.
 
 ## Screenshots
 
@@ -175,9 +175,9 @@ Sources must be **public channels with the web preview turned on**: the service 
 
 The web preview of a channel does not give large videos ("Media is too big"), GIFs or files, and a bot cannot read channels it is not a member of. To get every photo and video of an album, large videos, GIFs and files, connect a Telegram user account, as Telethon scripts do:
 
-- Before writing a post, the account forwards the source post (with the rest of its album) to your bot. The bot keeps Telegram's file ids, which have no size limit, and the forwarded copy is deleted at once. The draft and the publication go out with those files.
+- Before a post is shown to you, the account forwards the source post (with the rest of its album) to your bot. The bot keeps Telegram's file ids, which have no size limit, and the forwarded copy is deleted at once. The post you are shown and the publication go out with those files.
 - Reading channels still goes through the web preview; the account is used only for media.
-- Without an account, or for a channel that forbids forwarding, media comes from the web preview and the proposal says what is missing.
+- Without an account, or for a channel that forbids forwarding, media comes from the web preview and the post says what is missing.
 
 **In bb:** Settings → *Аккаунт Telegram*. Enter `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org) → *API development tools*, then the phone number, the code Telegram sends you and, if the account has one, the cloud password. `bb newsdesk account status` shows the state; `bb newsdesk account logout` forgets the login.
 
@@ -312,6 +312,7 @@ The default model names are those of bb's Codex provider. With another backend, 
 
 | Field | Default | Meaning |
 |---|---|---|
+| `reviewDrafts` | `false` | `false`: the bot shows the source post with **Accept** and **Reject**; **Accept** writes and publishes it at once. `true`: the written post is sent for review first (**Publish**, **Another variant**, **Edit**). Proposals still waiting for review when you turn it off become single posts with the two buttons. |
 | `proposeAll` | `true` | Propose every new news hook; the models only look for repeats (the cheap checks above still apply). `false` also drops what does not fit `channelProfile` or scores below `minScore`. |
 | `skipAds` | `true` | Drop posts marked as advertising (`#реклама`, `erid`). |
 | `channelProfile` | an AI-news channel | What your channel is about. The writer always sees it; the filter uses it only when `proposeAll` is `false`. |
@@ -357,11 +358,11 @@ The default model names are those of bb's Codex provider. With another backend, 
 
 | Command or action | What happens |
 |---|---|
-| ✅ **Publish** | The post goes to your channel; the chat keeps `✅ Published No. N: «…» open`. |
-| ❌ **Reject** | Optional reason buttons appear; the chat keeps `❌ Rejected No. N: «…» — reason`. |
-| 🔁 **Another variant** | A new draft replaces the old one. |
-| ✏️ **Edit** | Write what to change ("shorter", "add the repository link"), or send your own text; bold and links are kept. |
-| Forward any post | Drafted out of turn. Already published? The bot tells you. |
+| ✅ **Принять** (Accept) | The post is rewritten in your channel's voice and published; the same message becomes `✅ Размещено №N: «…» открыть`. |
+| ❌ **Отклонить** (Reject) | Nothing is published; the same message becomes `❌ Отклонено №N: «…»` with optional reason buttons. |
+| 🔁 **Ещё раз** (Try again) | Shown when writing or publishing failed; tries again. |
+| Forward any post | The bot answers with **Accept** and **Reject**. Already published? The bot tells you. |
+| With `reviewDrafts` on | ✅ **Publish** and ❌ **Reject** under the written post; 🔁 **Another variant** writes a new one; ✏️ **Edit** takes what to change ("shorter", "add the repository link") or your own text, keeping bold and links. |
 | `/status`, `/queue`, `/sources` | State, waiting proposals (sent again), source list. |
 | `/add @ch`, `/remove @ch`, `/pause @ch`, `/resume @ch` | Manage sources. |
 | `/collect` | Check the channels now. |

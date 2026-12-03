@@ -23,6 +23,8 @@ export interface TmePost {
   url: string;
   date: string;
   text: string;
+  /** The text with its formatting (bold, links, quotes) as HTML the Bot API accepts, to show the post as it is. */
+  html: string;
   media: TmeMedia[];
   links: string[];
   forwardedFrom: string | null;
@@ -121,6 +123,40 @@ function renderText($: cheerio.CheerioAPI, root: Element, links: Set<string>): s
     .trim();
 }
 
+const HTML_TAGS: Record<string, string> = { b: "b", strong: "b", i: "i", em: "i", u: "u", ins: "u", s: "s", strike: "s", del: "s", code: "code", pre: "pre", blockquote: "blockquote" };
+
+/** Message HTML of the web preview to the HTML the Bot API accepts: formatting and links kept, the rest reduced to text. */
+function renderHtml($: cheerio.CheerioAPI, root: Element): string {
+  const escape = (value: string) => value.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
+  const walk = (node: AnyNode): string => {
+    if (node.type === "text") return escape(node.data);
+    if (!isElement(node)) return "";
+    const name = node.name.toLowerCase();
+    if (name === "br") return "\n";
+    // Emoji are drawn as pictures with the character inside; keep the character only.
+    const classes = node.attribs.class ?? "";
+    if (/\bemoji\b/u.test(classes)) return escape($(node).text());
+    const inner = node.children.map(walk).join("");
+    if (name === "a") {
+      const href = node.attribs.href ?? "";
+      if (!/^https?:\/\//iu.test(href) || /^https?:\/\/t\.me\/s\/[^?]+\?q=/iu.test(href)) return inner;
+      // A quote or angle bracket in an address is percent-encoded, as a browser would send it.
+      const safe = href.replace(/"/gu, "%22").replace(/</gu, "%3C").replace(/>/gu, "%3E").replace(/&/gu, "&amp;");
+      return `<a href="${safe}">${inner}</a>`;
+    }
+    if (name === "tg-spoiler" || /\btg-spoiler\b/u.test(classes)) return `<tg-spoiler>${inner}</tg-spoiler>`;
+    const tag = HTML_TAGS[name];
+    return tag === undefined ? inner : `<${tag}>${inner}</${tag}>`;
+  };
+  return root.children
+    .map(walk)
+    .join("")
+    .replace(/\u00a0/gu, " ")
+    .replace(/[ \t]+\n/gu, "\n")
+    .replace(/\n{3,}/gu, "\n\n")
+    .trim();
+}
+
 export function parseChannelPage(html: string, channel: string): TmeChannelPage {
   const $ = cheerio.load(html);
   if ($(".tgme_channel_info").length === 0 && $(".tgme_widget_message").length === 0) {
@@ -143,6 +179,7 @@ export function parseChannelPage(html: string, channel: string): TmeChannelPage 
     const links = new Set<string>();
     const textNode = message.find(".tgme_widget_message_text.js-message_text").last().get(0);
     const text = textNode === undefined ? "" : renderText($, textNode, links);
+    const formatted = textNode === undefined ? "" : renderHtml($, textNode);
 
     const media: TmeMedia[] = [];
     message.find(".tgme_widget_message_photo_wrap").each((__, photo) => {
@@ -180,6 +217,7 @@ export function parseChannelPage(html: string, channel: string): TmeChannelPage 
       url: `https://t.me/${channel}/${id}`,
       date,
       text,
+      html: formatted,
       media,
       links: [...links],
       forwardedFrom: forwarded.length === 0 ? null : forwarded.text().trim() || null,

@@ -7,10 +7,12 @@ description: Manage the news desk for the user's Telegram channel with the `bb n
 
 The newsdesk plugin watches public Telegram channels, drops repeats of news
 the owner already has (and, only when `editorial.proposeAll` is `false`,
-off-topic or low-scoring posts), writes drafts in the voice of the user's
-channel, and sends each draft to the owner in Telegram with Publish and Reject
-buttons. Nothing
-is published without the owner's decision. The admin page is "Редакция
+off-topic or low-scoring posts) and sends each new post to the owner in
+Telegram as it is, with Принять (accept) and Отклонить (reject) on the same
+message. Принять rewrites it in the voice of the user's channel and publishes
+it; that message then shows the outcome. With `editorial.reviewDrafts` on, the
+written draft is sent for review first (Разместить, Отказать, Другой вариант,
+Править). Nothing is published without the owner's decision. The admin page is "Редакция
 новостей" in the bb sidebar.
 
 ## Commands
@@ -23,9 +25,9 @@ is published without the owner's decision. The admin page is "Редакция
 | `bb newsdesk source remove <channel>` | Remove a channel |
 | `bb newsdesk source pause <channel>` / `source resume <channel>` | Stop and restart watching one channel |
 | `bb newsdesk collect` | Check all channels now and report new posts per channel |
-| `bb newsdesk queue [--status <s>] [--limit <n>]` | Stories by status; default `proposed` |
+| `bb newsdesk queue [--status <s>] [--limit <n>]` | Stories by status; default: waiting for the owner (`proposed`, and `candidate` when `reviewDrafts` is off) |
 | `bb newsdesk show <id>` | Draft, notes and source posts of one story |
-| `bb newsdesk publish <id>` | Publish a proposed story to the channel |
+| `bb newsdesk publish <id>` | Publish a story to the channel. With `reviewDrafts` off this is Принять: the post is written and published in the background; follow it with `show` |
 | `bb newsdesk reject <id> [--reason <text>]` | Reject a story |
 | `bb newsdesk regenerate <id> [--instruction <text>]` | Ask for another draft; it is written in the background |
 | `bb newsdesk restore <id>` | Bring a filtered, rejected or failed story back for drafting |
@@ -35,7 +37,9 @@ is published without the owner's decision. The admin page is "Редакция
 | `bb newsdesk llm-test [--which filter\|writer]` | Check that the model answers |
 
 `status`, `sources`, `queue` and `show` take `--json`. Statuses:
-`candidate` (waiting for a draft), `proposed` (waiting for the owner),
+`candidate` (passed the filter, no draft yet: with `reviewDrafts` off it waits
+for the owner's Принять; `[candidate, принято]` means accepted and being
+written), `proposed` (draft written, waiting for the owner),
 `publishing` (being sent to the channel), `published`, `rejected`, `filtered`
 (dropped, with the reason), `own` (already on the channel), `failed` (drafting
 failed three times; `restore` brings it back).
